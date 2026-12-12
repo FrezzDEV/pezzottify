@@ -46,26 +46,30 @@ that is neither archived nor derivable.
 
 Pezzottify runs on penso1; homelab's `sct-archive` uploads it to ScT on farlab,
 in three archives (configuration and restore steps in homelab's
-`sct-archive/README.md`):
+`sct-archive/README.md`). Each is a directory tree in ScT, updated in place:
+files whose size and mtime are unchanged are not read again, and nothing is
+written on penso1. Databases are read live, inside one read transaction, while
+the server runs.
 
 | Archive | When | Contents |
 |---|---|---|
-| `pezzottify` | nightly | every backed-up database except `catalog.db`, as SQL dumps; `ingestion_uploads/`; the push key |
-| `pezzottify-catalog` | weekly | `catalog.db` as a SQL dump |
+| `pezzottify` | nightly | every backed-up database except `catalog.db`, as SQL dumps (`<name>.db.sql`); `ingestion_uploads/`; the push key |
+| `pezzottify-catalog` | weekly | `catalog.db` as a SQL dump (`catalog.db.sql`) |
 | `pezzottify-media` | weekly, after the catalog | `audio/` and `images/` |
 
 ScT stores each ~1 MB content-defined chunk once, so a run uploads only what
 changed: a few megabytes on a normal night, and the new audio once a week.
-Databases are archived as SQL dumps because a dump keeps rows in key order
-without indexes, so a few changed rows change a few chunks; a raw file copy
-scatters them over the whole file.
+Databases are sent as SQL dumps because a dump keeps rows in key order without
+indexes, so a few changed rows change a few chunks; a raw file copy scatters
+them over the whole file. The dump is generated in memory from the read
+transaction (twice per upload: to plan, then to send) and never stored.
 
 ## Restoring
 
 1. Stop the server.
-2. Unpack each archive's latest version. Load every `<name>.db.sql` with
-   `sqlite3 <name>.db < <name>.db.sql`; copy files and directories back as they
-   are.
+2. Download each archive's latest snapshot into place and give the files to the
+   server's user (ScT keeps no owners). Load every `<name>.db.sql` with
+   `sqlite3 <name>.db < <name>.db.sql`, then delete the dumps.
 3. Start the server without a `search.db`. It builds the index from
    `catalog.db` in the background (hours for the full catalog; search answers
    only from what is indexed meanwhile), and the popularity job recomputes

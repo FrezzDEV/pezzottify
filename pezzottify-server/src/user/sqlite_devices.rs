@@ -217,77 +217,21 @@ impl user_store::DeviceStore for SqliteUserStore {
         let start = Instant::now();
         let conn = self.conn.lock().unwrap();
 
-        let policy_row: Option<(String,)> = conn
+        let mode: Option<String> = conn
             .query_row(
                 "SELECT mode FROM device_share_policy WHERE device_id = ?1",
                 params![device_id],
-                |row| Ok((row.get(0)?,)),
+                |row| row.get(0),
             )
             .optional()?;
 
-        let mode = match policy_row.map(|(m,)| m) {
-            Some(m) => match m.as_str() {
-                "allow_everyone" => DeviceShareMode::AllowEveryone,
-                "deny_everyone" => DeviceShareMode::DenyEveryone,
-                "custom" => DeviceShareMode::Custom,
-                _ => DeviceShareMode::DenyEveryone,
-            },
-            None => {
-                record_db_query("get_device_share_policy", start.elapsed());
-                return Ok(DeviceSharePolicy::default());
-            }
-        };
-
-        let mut allow_users = Vec::new();
-        let mut allow_roles = Vec::new();
-        let mut deny_users = Vec::new();
-
-        let mut stmt = conn.prepare(
-            "SELECT rule_type, subject_type, subject_value
-             FROM device_share_rule WHERE device_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![device_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-
-        for row in rows {
-            let (rule_type, subject_type, subject_value) = row?;
-            match (rule_type.as_str(), subject_type.as_str()) {
-                ("allow", "user_id") => {
-                    if let Ok(id) = subject_value.parse::<usize>() {
-                        allow_users.push(id);
-                    }
-                }
-                ("allow", "role") => {
-                    if let Some(role) = UserRole::from_str(&subject_value) {
-                        allow_roles.push(role);
-                    }
-                }
-                ("deny", "user_id") => {
-                    if let Ok(id) = subject_value.parse::<usize>() {
-                        deny_users.push(id);
-                    }
-                }
-                _ => {}
-            }
-        }
-
         record_db_query("get_device_share_policy", start.elapsed());
-        Ok(DeviceSharePolicy {
-            mode,
-            allow_users,
-            allow_roles,
-            deny_users,
-        })
+        Ok(mode
+            .and_then(|m| DeviceSharePolicy::parse(&m))
+            .unwrap_or_default())
     }
 
     fn set_device_share_policy(&self, device_id: usize, policy: &DeviceSharePolicy) -> Result<()> {
-        policy.validate()?;
-
         let start = Instant::now();
         let conn = self.conn.lock().unwrap();
         let now = SystemTime::now()
@@ -295,49 +239,20 @@ impl user_store::DeviceStore for SqliteUserStore {
             .unwrap()
             .as_secs() as i64;
 
-        let mode_str = match policy.mode {
-            DeviceShareMode::AllowEveryone => "allow_everyone",
-            DeviceShareMode::DenyEveryone => "deny_everyone",
-            DeviceShareMode::Custom => "custom",
-        };
-
         conn.execute(
             "INSERT INTO device_share_policy (device_id, mode, updated_at)
              VALUES (?1, ?2, ?3)
              ON CONFLICT(device_id) DO UPDATE SET
                 mode = ?2,
                 updated_at = ?3",
-            params![device_id, mode_str, now],
+            params![device_id, policy.as_str(), now],
         )?;
 
+        // Rules of the earlier custom mode no longer apply.
         conn.execute(
             "DELETE FROM device_share_rule WHERE device_id = ?1",
             params![device_id],
         )?;
-
-        if policy.mode == DeviceShareMode::Custom {
-            for user_id in &policy.allow_users {
-                conn.execute(
-                    "INSERT OR IGNORE INTO device_share_rule (device_id, rule_type, subject_type, subject_value, created_at)
-                     VALUES (?1, 'allow', 'user_id', ?2, ?3)",
-                    params![device_id, user_id.to_string(), now],
-                )?;
-            }
-            for role in &policy.allow_roles {
-                conn.execute(
-                    "INSERT OR IGNORE INTO device_share_rule (device_id, rule_type, subject_type, subject_value, created_at)
-                     VALUES (?1, 'allow', 'role', ?2, ?3)",
-                    params![device_id, role.as_str().to_lowercase(), now],
-                )?;
-            }
-            for user_id in &policy.deny_users {
-                conn.execute(
-                    "INSERT OR IGNORE INTO device_share_rule (device_id, rule_type, subject_type, subject_value, created_at)
-                     VALUES (?1, 'deny', 'user_id', ?2, ?3)",
-                    params![device_id, user_id.to_string(), now],
-                )?;
-            }
-        }
 
         record_db_query("set_device_share_policy", start.elapsed());
         Ok(())

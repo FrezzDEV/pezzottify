@@ -38,12 +38,15 @@ data class DevicesScreenState(
     val remoteControlDeviceId: Int? = null,
 )
 
+/** Share policy names used by the server. */
+object DeviceShareMode {
+    const val EVERYONE = "everyone"
+    const val ONLY_ME = "only_me"
+    const val NEVER = "never"
+}
+
 data class DeviceSharePolicyUiState(
-    val mode: String = "deny_everyone",
-    val allowUsers: String = "",
-    val denyUsers: String = "",
-    val allowAdmin: Boolean = false,
-    val allowRegular: Boolean = false,
+    val mode: String = DeviceShareMode.ONLY_ME,
     val isLoading: Boolean = false,
     val isSaving: Boolean = false,
     val error: String? = null,
@@ -51,9 +54,6 @@ data class DeviceSharePolicyUiState(
 
 data class DeviceSharePolicyUi(
     val mode: String,
-    val allowUsers: List<Int>,
-    val denyUsers: List<Int>,
-    val allowRoles: List<String>,
 )
 
 data class RegisteredDeviceInfo(
@@ -204,22 +204,6 @@ class DevicesScreenViewModel @Inject constructor(
         updatePolicyField(deviceId) { it.copy(mode = mode, error = null) }
     }
 
-    fun updateAllowUsers(deviceId: Int, text: String) {
-        updatePolicyField(deviceId) { it.copy(allowUsers = text, error = null) }
-    }
-
-    fun updateDenyUsers(deviceId: Int, text: String) {
-        updatePolicyField(deviceId) { it.copy(denyUsers = text, error = null) }
-    }
-
-    fun updateAllowAdmin(deviceId: Int, enabled: Boolean) {
-        updatePolicyField(deviceId) { it.copy(allowAdmin = enabled, error = null) }
-    }
-
-    fun updateAllowRegular(deviceId: Int, enabled: Boolean) {
-        updatePolicyField(deviceId) { it.copy(allowRegular = enabled, error = null) }
-    }
-
     fun saveSharePolicy(deviceId: Int) {
         val current = mutableSharePolicies.value[deviceId] ?: return
         viewModelScope.launch {
@@ -239,16 +223,8 @@ class DevicesScreenViewModel @Inject constructor(
         mutableSharePolicies.value = mutableSharePolicies.value + (deviceId to transform(current))
     }
 
-    private fun mapPolicyToUi(policy: DeviceSharePolicyUi): DeviceSharePolicyUiState {
-        val roles = policy.allowRoles.toSet()
-        return DeviceSharePolicyUiState(
-            mode = policy.mode,
-            allowUsers = policy.allowUsers.joinToString(", "),
-            denyUsers = policy.denyUsers.joinToString(", "),
-            allowAdmin = roles.contains("admin"),
-            allowRegular = roles.contains("regular"),
-        )
-    }
+    private fun mapPolicyToUi(policy: DeviceSharePolicyUi): DeviceSharePolicyUiState =
+        DeviceSharePolicyUiState(mode = policy.mode)
 
     interface Interactor {
         fun observeDevicesScreenState(): Flow<DevicesScreenState>

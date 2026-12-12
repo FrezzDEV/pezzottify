@@ -491,13 +491,9 @@
     <!-- DEVICES SCREEN -->
     <string name="device_sharing">Device Sharing</string>
     <string name="saving">Saving…</string>
-    <string name="deny_everyone">Deny everyone</string>
     <string name="allow_everyone">Allow everyone</string>
-    <string name="custom">Custom</string>
-    <string name="allow_users_ids">Allow users (IDs)</string>
-    <string name="deny_users_ids">Deny users (IDs)</string>
-    <string name="allow_admin">Allow Admin</string>
-    <string name="allow_regular">Allow Regular</string>
+    <string name="allow_only_me">Allow only me</string>
+    <string name="share_never">Never</string>
     <string name="disconnect">Disconnect</string>
     <string name="control_this_device">Control this device</string>
     <string name="no_devices_connected">No devices connected</string>

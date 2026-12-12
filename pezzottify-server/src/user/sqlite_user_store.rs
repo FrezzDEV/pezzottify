@@ -6,9 +6,7 @@ use crate::sqlite_persistence::{
     configure_connection, preflight_versioned_schema, Column, ForeignKey, ForeignKeyOnChange,
     SqlType, Table, VersionedSchema, BASE_DB_VERSION, DEFAULT_TIMESTAMP,
 };
-use crate::user::device::{
-    Device, DeviceRegistration, DeviceShareMode, DeviceSharePolicy, DeviceType,
-};
+use crate::user::device::{Device, DeviceRegistration, DeviceSharePolicy, DeviceType};
 use crate::user::permissions::UserRole;
 use crate::user::user_models::{
     BandwidthSummary, BandwidthUsage, CategoryBandwidth, DailyListeningStats, DailyTrackPlayCount,

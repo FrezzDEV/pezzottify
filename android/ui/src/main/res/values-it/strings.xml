@@ -491,13 +491,9 @@
     <!-- DEVICES SCREEN -->
     <string name="device_sharing">Condivisione dispositivo</string>
     <string name="saving">Salvataggio…</string>
-    <string name="deny_everyone">Nega a tutti</string>
     <string name="allow_everyone">Consenti a tutti</string>
-    <string name="custom">Personalizzato</string>
-    <string name="allow_users_ids">Consenti utenti (ID)</string>
-    <string name="deny_users_ids">Nega utenti (ID)</string>
-    <string name="allow_admin">Consenti Admin</string>
-    <string name="allow_regular">Consenti Regular</string>
+    <string name="allow_only_me">Consenti solo a me</string>
+    <string name="share_never">Mai</string>
     <string name="disconnect">Disconnetti</string>
     <string name="control_this_device">Controlla questo dispositivo</string>
     <string name="no_devices_connected">Nessun dispositivo connesso</string>

@@ -15,8 +15,7 @@ use super::connection::ConnectionManager;
 use super::messages::{msg_types, ServerMessage};
 use super::playback_messages::*;
 use crate::db_executor::{DbHandle, DbPriority};
-use crate::user::device::{DeviceShareMode, DeviceSharePolicy};
-use crate::user::permissions::UserRole;
+use crate::user::device::DeviceSharePolicy;
 use crate::user::UserManager;
 
 /// Maximum queue size to prevent memory exhaustion.
@@ -156,7 +155,7 @@ impl PlaybackSessionManager {
     /// database. Falls back to the default (deny everyone) on error.
     async fn get_share_policy(&self, device_id: usize) -> DeviceSharePolicy {
         if let Some(policy) = self.share_policies.read().await.get(&device_id) {
-            return policy.clone();
+            return *policy;
         }
         let policy = self
             .user_manager
@@ -167,10 +166,7 @@ impl PlaybackSessionManager {
             })
             .await
             .unwrap_or_default();
-        self.share_policies
-            .write()
-            .await
-            .insert(device_id, policy.clone());
+        self.share_policies.write().await.insert(device_id, policy);
         policy
     }
 
@@ -205,60 +201,46 @@ impl PlaybackSessionManager {
             .map(|(uid, _)| *uid)
     }
 
-    async fn is_user_allowed_for_device(
+    /// Whether `viewer_device_id`, a device of `viewer_user_id`, can see and
+    /// control `device_id`, a device of `owner_user_id`. A device always sees
+    /// itself; otherwise the share policy of `device_id` decides.
+    async fn can_access_device(
         &self,
         owner_user_id: usize,
         device_id: usize,
-        user_id: usize,
+        viewer_user_id: usize,
+        viewer_device_id: usize,
     ) -> bool {
-        if owner_user_id == user_id {
+        if device_id == viewer_device_id {
             return true;
         }
-
         let policy = self.get_share_policy(device_id).await;
-        match policy.mode {
-            DeviceShareMode::AllowEveryone => true,
-            DeviceShareMode::DenyEveryone => false,
-            DeviceShareMode::Custom => {
-                if policy.deny_users.contains(&user_id) {
-                    return false;
-                }
-                if policy.allow_users.contains(&user_id) {
-                    return true;
-                }
-                if policy.allow_roles.is_empty() {
-                    return false;
-                }
-                // Only the role rule needs the database.
-                let roles = self
-                    .user_manager
-                    .run(DbPriority::Interactive, move |manager| {
-                        Ok(manager.get_user_roles(user_id).unwrap_or_default())
-                    })
-                    .await
-                    .unwrap_or_default();
-                roles.iter().any(|role| policy.allow_roles.contains(role))
-            }
+        if owner_user_id == viewer_user_id {
+            policy.shared_with_own_devices()
+        } else {
+            policy.shared_with_other_users()
         }
     }
 
+    /// Connected users, other than the owner, who can see the device.
     async fn get_allowed_external_users(
         &self,
         owner_user_id: usize,
         device_id: usize,
     ) -> Vec<usize> {
-        let connected_users = self.connection_manager.get_connected_user_ids().await;
-        let mut allowed = Vec::new();
-        for user_id in connected_users {
-            if user_id != owner_user_id
-                && self
-                    .is_user_allowed_for_device(owner_user_id, device_id, user_id)
-                    .await
-            {
-                allowed.push(user_id);
-            }
+        if !self
+            .get_share_policy(device_id)
+            .await
+            .shared_with_other_users()
+        {
+            return Vec::new();
         }
-        allowed
+        self.connection_manager
+            .get_connected_user_ids()
+            .await
+            .into_iter()
+            .filter(|user_id| *user_id != owner_user_id)
+            .collect()
     }
 
     async fn broadcast_to_authorized_users(
@@ -268,10 +250,13 @@ impl PlaybackSessionManager {
         exclude_device_id: usize,
         message: ServerMessage,
     ) {
-        let _ = self
-            .connection_manager
-            .send_to_other_devices(owner_user_id, exclude_device_id, message.clone())
-            .await;
+        let policy = self.get_share_policy(device_id).await;
+        if policy.shared_with_own_devices() {
+            let _ = self
+                .connection_manager
+                .send_to_other_devices(owner_user_id, exclude_device_id, message.clone())
+                .await;
+        }
 
         let external_users = self
             .get_allowed_external_users(owner_user_id, device_id)
@@ -284,6 +269,37 @@ impl PlaybackSessionManager {
         }
     }
 
+    /// Send each connected device of `user_id`, except `exclude_device_id`,
+    /// the device list as that device sees it.
+    async fn send_device_lists(
+        &self,
+        user_id: usize,
+        exclude_device_id: Option<usize>,
+        change_type: &str,
+        changed_device_id: usize,
+    ) {
+        for viewer_device_id in self.connection_manager.get_connected_devices(user_id).await {
+            if Some(viewer_device_id) == exclude_device_id {
+                continue;
+            }
+            let devices = self.build_device_list(user_id, viewer_device_id).await;
+            let msg = ServerMessage::new(
+                msg_types::PLAYBACK_DEVICE_LIST_CHANGED,
+                DeviceListChangedPayload {
+                    devices,
+                    change: DeviceChange {
+                        change_type: change_type.to_string(),
+                        device_id: changed_device_id,
+                    },
+                },
+            );
+            let _ = self
+                .connection_manager
+                .send_to_device(user_id, viewer_device_id, msg)
+                .await;
+        }
+    }
+
     async fn broadcast_device_list_change(
         &self,
         owner_user_id: usize,
@@ -291,48 +307,30 @@ impl PlaybackSessionManager {
         change_type: &str,
         exclude_device_id: usize,
     ) {
-        let owner_devices = self.build_device_list(owner_user_id).await;
-        let owner_msg = ServerMessage::new(
-            msg_types::PLAYBACK_DEVICE_LIST_CHANGED,
-            DeviceListChangedPayload {
-                devices: owner_devices,
-                change: DeviceChange {
-                    change_type: change_type.to_string(),
-                    device_id,
-                },
-            },
-        );
-        let _ = self
-            .connection_manager
-            .send_to_other_devices(owner_user_id, exclude_device_id, owner_msg)
+        let policy = self.get_share_policy(device_id).await;
+        if policy.shared_with_own_devices() {
+            self.send_device_lists(
+                owner_user_id,
+                Some(exclude_device_id),
+                change_type,
+                device_id,
+            )
             .await;
+        }
 
         let external_users = self
             .get_allowed_external_users(owner_user_id, device_id)
             .await;
         for user_id in external_users {
-            let devices = self.build_device_list(user_id).await;
-            let msg = ServerMessage::new(
-                msg_types::PLAYBACK_DEVICE_LIST_CHANGED,
-                DeviceListChangedPayload {
-                    devices,
-                    change: DeviceChange {
-                        change_type: change_type.to_string(),
-                        device_id,
-                    },
-                },
-            );
-            let _ = self
-                .connection_manager
-                .broadcast_to_user(user_id, msg)
+            self.send_device_lists(user_id, None, change_type, device_id)
                 .await;
         }
     }
 
-    /// Push a fresh, per-recipient device list to the owner and to every
-    /// connected user after a share policy change. Every connected user is
-    /// notified, not only those who can see the device now, so users who
-    /// just lost visibility drop it from their list.
+    /// Push a fresh, per-device list to every connected device after a share
+    /// policy change. Every connected user is notified, not only those who
+    /// can see the device now, so devices that just lost visibility drop it
+    /// from their list.
     pub async fn broadcast_device_list_refresh(&self, device_id: usize) {
         let owner_user_id = match self.get_device_owner_id(device_id).await {
             Some(id) => id,
@@ -345,20 +343,7 @@ impl PlaybackSessionManager {
         }
 
         for user_id in recipients {
-            let devices = self.build_device_list(user_id).await;
-            let msg = ServerMessage::new(
-                msg_types::PLAYBACK_DEVICE_LIST_CHANGED,
-                DeviceListChangedPayload {
-                    devices,
-                    change: DeviceChange {
-                        change_type: "policy_changed".to_string(),
-                        device_id,
-                    },
-                },
-            );
-            let _ = self
-                .connection_manager
-                .broadcast_to_user(user_id, msg)
+            self.send_device_lists(user_id, None, "policy_changed", device_id)
                 .await;
         }
     }
@@ -400,7 +385,9 @@ impl PlaybackSessionManager {
             );
         }
 
-        let active_devices = self.build_active_devices_for_user(user_id).await;
+        let active_devices = self
+            .build_active_devices_for_device(user_id, device_id)
+            .await;
         let session_info = SessionInfo { active_devices };
 
         info!(
@@ -409,7 +396,7 @@ impl PlaybackSessionManager {
         );
 
         // Get list of connected devices
-        let connected_devices = self.build_device_list(user_id).await;
+        let connected_devices = self.build_device_list(user_id, device_id).await;
 
         // Broadcast device list changed to other devices
         self.broadcast_device_list_change(user_id, device_id, "connected", device_id)
@@ -427,26 +414,26 @@ impl PlaybackSessionManager {
         }
     }
 
-    /// Build the list of connected devices for a user.
-    async fn build_device_list(&self, user_id: usize) -> Vec<ConnectedDevice> {
-        let own_device_ids = self.connection_manager.get_connected_devices(user_id).await;
+    /// Build the list of connected devices that `viewer_device_id`, a device
+    /// of `user_id`, can see.
+    async fn build_device_list(
+        &self,
+        user_id: usize,
+        viewer_device_id: usize,
+    ) -> Vec<ConnectedDevice> {
         let all_device_ids = self.connection_manager.get_all_connected_devices().await;
 
-        let mut device_ids: Vec<(usize, usize)> =
-            own_device_ids.into_iter().map(|id| (user_id, id)).collect();
-
+        let mut device_ids: Vec<(usize, usize)> = Vec::new();
         for (owner_user_id, id) in all_device_ids {
-            if owner_user_id == user_id {
-                continue;
-            }
-            if !self
-                .is_user_allowed_for_device(owner_user_id, id, user_id)
+            if self
+                .can_access_device(owner_user_id, id, user_id, viewer_device_id)
                 .await
             {
-                continue;
+                device_ids.push((owner_user_id, id));
             }
-            device_ids.push((owner_user_id, id));
         }
+        // The viewer's own devices first.
+        device_ids.sort_by_key(|(owner_user_id, _)| *owner_user_id != user_id);
 
         let devices = self.devices.read().await;
         let sessions = self.sessions.read().await;
@@ -478,7 +465,11 @@ impl PlaybackSessionManager {
             .collect()
     }
 
-    async fn build_active_devices_for_user(&self, user_id: usize) -> Vec<DevicePlaybackInfo> {
+    async fn build_active_devices_for_device(
+        &self,
+        user_id: usize,
+        viewer_device_id: usize,
+    ) -> Vec<DevicePlaybackInfo> {
         let sessions = self.sessions.read().await;
         let devices_guard = self.devices.read().await;
         let mut candidates = Vec::new();
@@ -497,10 +488,9 @@ impl PlaybackSessionManager {
 
         let mut active_devices = Vec::with_capacity(candidates.len());
         for (owner_user_id, device_id, name, ds) in candidates {
-            if owner_user_id != user_id
-                && !self
-                    .is_user_allowed_for_device(owner_user_id, device_id, user_id)
-                    .await
+            if !self
+                .can_access_device(owner_user_id, device_id, user_id, viewer_device_id)
+                .await
             {
                 continue;
             }
@@ -697,10 +687,9 @@ impl PlaybackSessionManager {
             .await
             .ok_or(PlaybackError::DeviceNotFound)?;
 
-        if owner_user_id != user_id
-            && !self
-                .is_user_allowed_for_device(owner_user_id, target_device_id, user_id)
-                .await
+        if !self
+            .can_access_device(owner_user_id, target_device_id, user_id, from_device_id)
+            .await
         {
             return Err(PlaybackError::Forbidden);
         }
@@ -739,12 +728,32 @@ impl PlaybackSessionManager {
             (user_id, device_id)
         };
 
-        if owner_user_id != user_id
-            && !self
-                .is_user_allowed_for_device(owner_user_id, target_id, user_id)
-                .await
+        if !self
+            .can_access_device(owner_user_id, target_id, user_id, device_id)
+            .await
         {
             return Err(PlaybackError::Forbidden);
+        }
+
+        // Own devices the requester may fall back to when it names no target.
+        let mut fallback_ids = Vec::new();
+        if target_device_id.is_none() {
+            let candidates: Vec<usize> = self
+                .sessions
+                .read()
+                .await
+                .get(&owner_user_id)
+                .map(|session| session.device_states.keys().copied().collect())
+                .unwrap_or_default();
+            for id in candidates {
+                if self
+                    .can_access_device(owner_user_id, id, user_id, device_id)
+                    .await
+                {
+                    fallback_ids.push(id);
+                }
+            }
+            fallback_ids.sort_unstable();
         }
 
         let sessions = self.sessions.read().await;
@@ -770,10 +779,13 @@ impl PlaybackSessionManager {
                         context: ds.queue_context.clone(),
                     });
                 }
-                // Return first available device's queue
-                if let Some((found_id, ds)) = session.device_states.iter().next() {
+                // Return the queue of another device it can see
+                if let Some((found_id, ds)) = fallback_ids
+                    .iter()
+                    .find_map(|id| session.device_states.get(id).map(|ds| (*id, ds)))
+                {
                     return Ok(QueueSyncPayload {
-                        device_id: *found_id,
+                        device_id: found_id,
                         queue: ds.queue.clone(),
                         queue_version: ds.queue_version,
                         context: ds.queue_context.clone(),
@@ -1030,16 +1042,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn policy_allow_everyone_allows_any_user() {
-        let (_temp, _conn, manager, user_manager) = setup_with_user_manager().await;
-
-        let owner_id = user_manager.add_user("owner").unwrap();
-        let other_id = user_manager.add_user("other").unwrap();
-
+    fn register_owned_device(user_manager: &UserManager, uuid: &str, owner_id: usize) -> usize {
         let device_id = user_manager
             .register_or_update_device(&crate::user::device::DeviceRegistration {
-                device_uuid: "device-uuid-allow-all".to_string(),
+                device_uuid: uuid.to_string(),
                 device_type: crate::user::device::DeviceType::Web,
                 device_name: Some("Owner Device".to_string()),
                 os_info: None,
@@ -1048,128 +1054,133 @@ mod tests {
         user_manager
             .associate_device_with_user(device_id, owner_id)
             .unwrap();
-
-        user_manager
-            .set_device_share_policy(device_id, &DeviceSharePolicy::allow_everyone())
-            .unwrap();
-
-        assert!(
-            manager
-                .is_user_allowed_for_device(owner_id, device_id, other_id)
-                .await
-        );
+        device_id
     }
 
-    #[tokio::test]
-    async fn policy_deny_everyone_denies_non_owner() {
+    /// Who can access a device of `owner_id` under `policy`: the device
+    /// itself, another device of the owner, a device of another user.
+    async fn access_under_policy(policy: DeviceSharePolicy) -> (bool, bool, bool) {
         let (_temp, _conn, manager, user_manager) = setup_with_user_manager().await;
-
         let owner_id = user_manager.add_user("owner").unwrap();
         let other_id = user_manager.add_user("other").unwrap();
-
-        let device_id = user_manager
-            .register_or_update_device(&crate::user::device::DeviceRegistration {
-                device_uuid: "device-uuid-deny-all".to_string(),
-                device_type: crate::user::device::DeviceType::Web,
-                device_name: Some("Owner Device".to_string()),
-                os_info: None,
-            })
-            .unwrap();
-        user_manager
-            .associate_device_with_user(device_id, owner_id)
-            .unwrap();
-
-        user_manager
-            .set_device_share_policy(device_id, &DeviceSharePolicy::deny_everyone())
-            .unwrap();
-
-        assert!(
-            !manager
-                .is_user_allowed_for_device(owner_id, device_id, other_id)
-                .await
-        );
-        assert!(
-            manager
-                .is_user_allowed_for_device(owner_id, device_id, owner_id)
-                .await
-        );
-    }
-
-    #[tokio::test]
-    async fn policy_disallow_overrides_allow_user() {
-        let (_temp, _conn, manager, user_manager) = setup_with_user_manager().await;
-
-        let owner_id = user_manager.add_user("owner").unwrap();
-        let other_id = user_manager.add_user("other").unwrap();
-
-        let device_id = user_manager
-            .register_or_update_device(&crate::user::device::DeviceRegistration {
-                device_uuid: "device-uuid-disallow".to_string(),
-                device_type: crate::user::device::DeviceType::Web,
-                device_name: Some("Owner Device".to_string()),
-                os_info: None,
-            })
-            .unwrap();
-        user_manager
-            .associate_device_with_user(device_id, owner_id)
-            .unwrap();
-
-        let policy = DeviceSharePolicy {
-            mode: DeviceShareMode::Custom,
-            allow_users: vec![other_id],
-            allow_roles: vec![],
-            deny_users: vec![other_id],
-        };
-
+        let device_id = register_owned_device(&user_manager, "device-uuid-policy", owner_id);
+        let sibling_id = register_owned_device(&user_manager, "device-uuid-sibling", owner_id);
+        let foreign_id = register_owned_device(&user_manager, "device-uuid-foreign", other_id);
         user_manager
             .set_device_share_policy(device_id, &policy)
             .unwrap();
 
-        assert!(
-            !manager
-                .is_user_allowed_for_device(owner_id, device_id, other_id)
-                .await
+        (
+            manager
+                .can_access_device(owner_id, device_id, owner_id, device_id)
+                .await,
+            manager
+                .can_access_device(owner_id, device_id, owner_id, sibling_id)
+                .await,
+            manager
+                .can_access_device(owner_id, device_id, other_id, foreign_id)
+                .await,
+        )
+    }
+
+    #[tokio::test]
+    async fn policy_everyone_shares_with_every_device() {
+        assert_eq!(
+            access_under_policy(DeviceSharePolicy::Everyone).await,
+            (true, true, true)
         );
     }
 
     #[tokio::test]
-    async fn policy_allows_by_role_when_not_denied() {
-        let (_temp, _conn, manager, user_manager) = setup_with_user_manager().await;
-
-        let owner_id = user_manager.add_user("owner").unwrap();
-        let other_id = user_manager.add_user("other").unwrap();
-        user_manager
-            .add_user_role(other_id, UserRole::Admin)
-            .unwrap();
-
-        let device_id = user_manager
-            .register_or_update_device(&crate::user::device::DeviceRegistration {
-                device_uuid: "device-uuid-role".to_string(),
-                device_type: crate::user::device::DeviceType::Web,
-                device_name: Some("Owner Device".to_string()),
-                os_info: None,
-            })
-            .unwrap();
-        user_manager
-            .associate_device_with_user(device_id, owner_id)
-            .unwrap();
-
-        let policy = DeviceSharePolicy {
-            mode: DeviceShareMode::Custom,
-            allow_users: vec![],
-            allow_roles: vec![UserRole::Admin],
-            deny_users: vec![],
-        };
-
-        user_manager
-            .set_device_share_policy(device_id, &policy)
-            .unwrap();
-
-        assert!(
-            manager
-                .is_user_allowed_for_device(owner_id, device_id, other_id)
-                .await
+    async fn policy_only_me_shares_with_own_devices() {
+        assert_eq!(
+            access_under_policy(DeviceSharePolicy::OnlyMe).await,
+            (true, true, false)
         );
+    }
+
+    #[tokio::test]
+    async fn policy_never_shares_with_no_other_device() {
+        assert_eq!(
+            access_under_policy(DeviceSharePolicy::Never).await,
+            (true, false, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn never_device_is_hidden_from_own_other_devices() {
+        let (_temp, conn_manager, manager, user_manager) = setup_with_user_manager().await;
+        let owner_id = user_manager.add_user("owner").unwrap();
+        let hidden = register_owned_device(&user_manager, "device-uuid-hidden", owner_id);
+        let sibling = register_owned_device(&user_manager, "device-uuid-visible", owner_id);
+        user_manager
+            .set_device_share_policy(hidden, &DeviceSharePolicy::Never)
+            .unwrap();
+
+        let (mut rx_hidden, _) = conn_manager
+            .register(owner_id, hidden, "web".to_string())
+            .await;
+        let (mut rx_sibling, _) = conn_manager
+            .register(owner_id, sibling, "android".to_string())
+            .await;
+        let _ = manager
+            .handle_hello(owner_id, hidden, "Hidden".to_string(), DeviceType::Web)
+            .await;
+        let welcome = manager
+            .handle_hello(owner_id, sibling, "Phone".to_string(), DeviceType::Android)
+            .await;
+        assert!(welcome.devices.iter().all(|d| d.id != hidden));
+
+        // The hidden device still sees itself and its sibling.
+        let ids: Vec<usize> = manager
+            .build_device_list(owner_id, hidden)
+            .await
+            .iter()
+            .map(|d| d.id)
+            .collect();
+        assert!(ids.contains(&hidden) && ids.contains(&sibling));
+        drain_messages(&mut rx_hidden).await;
+        drain_messages(&mut rx_sibling).await;
+
+        // Its state is not relayed to the sibling.
+        manager
+            .handle_state_update(owner_id, hidden, make_state("Song", true))
+            .await
+            .unwrap();
+        while let Ok(msg) = rx_sibling.try_recv() {
+            assert_ne!(msg.msg_type, msg_types::PLAYBACK_DEVICE_STATE);
+            assert_ne!(msg.msg_type, msg_types::PLAYBACK_DEVICE_LIST_CHANGED);
+        }
+
+        // The sibling can neither command it nor read its queue.
+        assert!(matches!(
+            manager
+                .handle_command(owner_id, sibling, hidden, "pause", serde_json::Value::Null)
+                .await,
+            Err(PlaybackError::Forbidden)
+        ));
+        assert!(matches!(
+            manager
+                .handle_request_queue(owner_id, sibling, Some(hidden))
+                .await,
+            Err(PlaybackError::Forbidden)
+        ));
+        let fallback = manager
+            .handle_request_queue(owner_id, sibling, None)
+            .await
+            .unwrap();
+        assert_ne!(fallback.device_id, hidden);
+
+        // The hidden device still gets the sibling's updates.
+        manager
+            .handle_state_update(owner_id, sibling, make_state("Other", true))
+            .await
+            .unwrap();
+        let mut got_state = false;
+        while let Ok(msg) = rx_hidden.try_recv() {
+            got_state |= msg.msg_type == msg_types::PLAYBACK_DEVICE_STATE;
+        }
+        assert!(got_state);
     }
 
     fn make_stopped_state() -> PlaybackState {
@@ -1503,7 +1514,7 @@ mod tests {
             .handle_hello(1, 200, "Phone".to_string(), DeviceType::Android)
             .await;
 
-        let before = manager.build_device_list(1).await;
+        let before = manager.build_device_list(1, 200).await;
         let web = before.iter().find(|d| d.id == 100).unwrap();
         assert!(!web.has_session);
         assert!(!web.is_playing);
@@ -1512,7 +1523,7 @@ mod tests {
             .handle_state_update(1, 100, make_state("Song", true))
             .await
             .unwrap();
-        let playing = manager.build_device_list(1).await;
+        let playing = manager.build_device_list(1, 200).await;
         let web = playing.iter().find(|d| d.id == 100).unwrap();
         assert!(web.has_session);
         assert!(web.is_playing);
@@ -1523,7 +1534,7 @@ mod tests {
             .handle_state_update(1, 100, make_state("Song", false))
             .await
             .unwrap();
-        let paused = manager.build_device_list(1).await;
+        let paused = manager.build_device_list(1, 200).await;
         let web = paused.iter().find(|d| d.id == 100).unwrap();
         assert!(web.has_session);
         assert!(!web.is_playing);
@@ -1590,40 +1601,31 @@ mod tests {
 
         let owner_id = user_manager.add_user("owner").unwrap();
         let other_id = user_manager.add_user("other").unwrap();
-        let device_id = user_manager
-            .register_or_update_device(&crate::user::device::DeviceRegistration {
-                device_uuid: "device-uuid-cache".to_string(),
-                device_type: crate::user::device::DeviceType::Web,
-                device_name: Some("Owner Device".to_string()),
-                os_info: None,
-            })
-            .unwrap();
-        user_manager
-            .associate_device_with_user(device_id, owner_id)
-            .unwrap();
+        let device_id = register_owned_device(&user_manager, "device-uuid-cache", owner_id);
+        let foreign_id = register_owned_device(&user_manager, "device-uuid-cache-o", other_id);
 
-        // Default policy denies and gets cached.
+        // Default policy (only me) hides it from others and gets cached.
         assert!(
             !manager
-                .is_user_allowed_for_device(owner_id, device_id, other_id)
+                .can_access_device(owner_id, device_id, other_id, foreign_id)
                 .await
         );
         assert!(manager.share_policies.read().await.contains_key(&device_id));
 
         // A database change alone is not seen until invalidated.
         user_manager
-            .set_device_share_policy(device_id, &DeviceSharePolicy::allow_everyone())
+            .set_device_share_policy(device_id, &DeviceSharePolicy::Everyone)
             .unwrap();
         assert!(
             !manager
-                .is_user_allowed_for_device(owner_id, device_id, other_id)
+                .can_access_device(owner_id, device_id, other_id, foreign_id)
                 .await
         );
 
         manager.invalidate_share_policy(device_id).await;
         assert!(
             manager
-                .is_user_allowed_for_device(owner_id, device_id, other_id)
+                .can_access_device(owner_id, device_id, other_id, foreign_id)
                 .await
         );
     }

@@ -309,63 +309,17 @@
         <span v-if="policyError" class="policyError">{{ policyError }}</span>
       </div>
       <p class="sectionDescription">
-        Choose who can control playback on this device.
+        Choose who can see and control playback on this device.
       </p>
       <div class="policyModeRow">
-        <label class="policyOption">
-          <input
-            type="radio"
-            value="deny_everyone"
-            v-model="policyState.mode"
-          />
-          <span>Deny everyone</span>
+        <label
+          v-for="option in policyOptions"
+          :key="option.value"
+          class="policyOption"
+        >
+          <input type="radio" :value="option.value" v-model="policyMode" />
+          <span>{{ option.label }}</span>
         </label>
-        <label class="policyOption">
-          <input
-            type="radio"
-            value="allow_everyone"
-            v-model="policyState.mode"
-          />
-          <span>Allow everyone</span>
-        </label>
-        <label class="policyOption">
-          <input type="radio" value="custom" v-model="policyState.mode" />
-          <span>Custom</span>
-        </label>
-      </div>
-
-      <div v-if="policyState.mode === 'custom'" class="policyRules">
-        <div class="policyField">
-          <label for="allow-users">Allow users (IDs, comma separated)</label>
-          <input
-            id="allow-users"
-            v-model="policyState.allowUsers"
-            type="text"
-            placeholder="e.g. 12, 34"
-          />
-        </div>
-        <div class="policyField">
-          <label for="deny-users">Deny users (IDs, comma separated)</label>
-          <input
-            id="deny-users"
-            v-model="policyState.denyUsers"
-            type="text"
-            placeholder="e.g. 56"
-          />
-        </div>
-        <div class="policyField">
-          <label>Allow roles</label>
-          <div class="policyRoleRow">
-            <label class="policyOption">
-              <input type="checkbox" v-model="policyState.allowRoles.admin" />
-              <span>Admin</span>
-            </label>
-            <label class="policyOption">
-              <input type="checkbox" v-model="policyState.allowRoles.regular" />
-              <span>Regular</span>
-            </label>
-          </div>
-        </div>
       </div>
 
       <div class="policyActions">
@@ -417,35 +371,18 @@ function remoteImageUrls(currentTrack) {
   return remoteImageUrlCache[id];
 }
 
-const policyState = ref({
-  mode: "deny_everyone",
-  allowUsers: "",
-  denyUsers: "",
-  allowRoles: {
-    admin: false,
-    regular: false,
-  },
-});
+const policyOptions = [
+  { value: "everyone", label: "Allow everyone" },
+  { value: "only_me", label: "Allow only me" },
+  { value: "never", label: "Never" },
+];
+const policyMode = ref("only_me");
 const policyLoaded = ref(false);
 const policySaving = ref(false);
 const policyError = ref("");
 
-function normalizeIdList(input) {
-  return input
-    .split(",")
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-    .map((s) => Number(s))
-    .filter((n) => Number.isFinite(n) && n > 0);
-}
-
 function applyPolicyResponse(policy) {
-  policyState.value.mode = policy.mode || "deny_everyone";
-  policyState.value.allowUsers = (policy.allow_users || []).join(", ");
-  policyState.value.denyUsers = (policy.deny_users || []).join(", ");
-  const roles = new Set(policy.allow_roles || []);
-  policyState.value.allowRoles.admin = roles.has("admin");
-  policyState.value.allowRoles.regular = roles.has("regular");
+  policyMode.value = policy.mode || "only_me";
 }
 
 async function loadPolicy() {
@@ -472,24 +409,7 @@ async function savePolicy() {
   policySaving.value = true;
   policyError.value = "";
   try {
-    const body = {
-      mode: policyState.value.mode,
-      allow_users:
-        policyState.value.mode === "custom"
-          ? normalizeIdList(policyState.value.allowUsers)
-          : [],
-      deny_users:
-        policyState.value.mode === "custom"
-          ? normalizeIdList(policyState.value.denyUsers)
-          : [],
-      allow_roles:
-        policyState.value.mode === "custom"
-          ? [
-              ...(policyState.value.allowRoles.admin ? ["admin"] : []),
-              ...(policyState.value.allowRoles.regular ? ["regular"] : []),
-            ]
-          : [],
-    };
+    const body = { mode: policyMode.value };
     const res = await axios.put(
       `/v1/user/devices/${sessionStore.myDeviceId}/share_policy`,
       body,
@@ -865,8 +785,7 @@ const sharedDevices = computed(() =>
   cursor: pointer;
   padding: 0;
 }
-.policyModeRow,
-.policyRoleRow {
+.policyModeRow {
   display: flex;
   flex-wrap: wrap;
   gap: 12px 24px;
@@ -884,36 +803,6 @@ const sharedDevices = computed(() =>
   width: 18px;
   height: 18px;
   margin: 0;
-}
-.policyRules {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 20px;
-}
-.policyField {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-width: 0;
-  font-size: 14px;
-}
-.policyField:last-child {
-  grid-column: 1 / -1;
-}
-.policyField input[type="text"] {
-  min-width: 0;
-  width: 100%;
-  min-height: 44px;
-  padding: 10px 12px;
-  border: 1px solid #727272;
-  border-radius: 4px;
-  background: #242424;
-  color: var(--text-base);
-  font: inherit;
-}
-.policyField input[type="text"]:focus {
-  outline: 2px solid white;
-  outline-offset: -2px;
 }
 .policyActions {
   display: flex;
@@ -954,9 +843,6 @@ input:focus-visible {
   .controlsRow {
     grid-column: 1 / -1;
     justify-content: center;
-  }
-  .policyRules {
-    grid-template-columns: 1fr;
   }
   .deviceName {
     max-width: calc(100% - 48px);

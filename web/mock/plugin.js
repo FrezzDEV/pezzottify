@@ -17,12 +17,7 @@ import {
 
 export function mockPlugin() {
   let state = freshState();
-  let deviceSharePolicy = {
-    mode: "deny_everyone",
-    allow_users: [],
-    deny_users: [],
-    allow_roles: [],
-  };
+  let deviceSharePolicy = { mode: "only_me" };
   const misses = new Set();
   const sound = audio();
   const requests = [
@@ -529,12 +524,7 @@ export function mockPlugin() {
             name: "Living room speaker",
             device_name: "Living room speaker",
             device_type: "android",
-            share_policy: {
-              mode: "deny_everyone",
-              allow_users: [],
-              deny_users: [],
-              allow_roles: [],
-            },
+            share_policy: { mode: "only_me" },
             is_online: true,
             last_seen: 1780000000,
           },

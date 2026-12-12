@@ -372,23 +372,17 @@ async fn update_user_settings(
 
 // Device sharing endpoints
 
+/// Body and response of the share policy endpoint. `mode` is `everyone`,
+/// `only_me` or `never`; requests may still use the earlier names
+/// (`allow_everyone`, `deny_everyone`, `custom`).
 #[derive(Deserialize)]
 struct DeviceSharePolicyRequest {
     mode: String,
-    #[serde(default)]
-    allow_users: Vec<usize>,
-    #[serde(default)]
-    allow_roles: Vec<String>,
-    #[serde(default)]
-    deny_users: Vec<usize>,
 }
 
 #[derive(Serialize)]
 struct DeviceSharePolicyResponse {
-    mode: String,
-    allow_users: Vec<usize>,
-    allow_roles: Vec<String>,
-    deny_users: Vec<usize>,
+    mode: &'static str,
 }
 
 #[derive(Serialize)]
@@ -408,24 +402,9 @@ struct DevicesResponse {
     devices: Vec<DeviceInfoResponse>,
 }
 
-fn policy_mode_to_str(mode: DeviceShareMode) -> &'static str {
-    match mode {
-        DeviceShareMode::AllowEveryone => "allow_everyone",
-        DeviceShareMode::DenyEveryone => "deny_everyone",
-        DeviceShareMode::Custom => "custom",
-    }
-}
-
 fn policy_to_response(policy: DeviceSharePolicy) -> DeviceSharePolicyResponse {
     DeviceSharePolicyResponse {
-        mode: policy_mode_to_str(policy.mode).to_string(),
-        allow_users: policy.allow_users,
-        allow_roles: policy
-            .allow_roles
-            .into_iter()
-            .map(|r| r.as_str().to_lowercase())
-            .collect(),
-        deny_users: policy.deny_users,
+        mode: policy.as_str(),
     }
 }
 
@@ -496,38 +475,14 @@ async fn put_device_share_policy(
         return StatusCode::FORBIDDEN.into_response();
     }
 
-    let mode = match body.mode.as_str() {
-        "allow_everyone" => DeviceShareMode::AllowEveryone,
-        "deny_everyone" => DeviceShareMode::DenyEveryone,
-        "custom" => DeviceShareMode::Custom,
-        _ => return (StatusCode::BAD_REQUEST, "Invalid mode").into_response(),
+    let Some(policy) = DeviceSharePolicy::parse(&body.mode) else {
+        return (StatusCode::BAD_REQUEST, "Invalid mode").into_response();
     };
 
-    let mut allow_roles = Vec::new();
-    for role in body.allow_roles {
-        let parsed = match UserRole::from_str(&role) {
-            Some(r) => r,
-            None => return (StatusCode::BAD_REQUEST, "Invalid role").into_response(),
-        };
-        allow_roles.push(parsed);
-    }
-
-    let policy = DeviceSharePolicy {
-        mode,
-        allow_users: body.allow_users,
-        allow_roles,
-        deny_users: body.deny_users,
-    };
-
-    if let Err(err) = policy.validate() {
-        return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
-    }
-
-    let stored_policy = policy.clone();
     if let Err(error) = database
         .user_manager
         .run(DbPriority::Interactive, move |manager| {
-            manager.set_device_share_policy(device_id, &stored_policy)
+            manager.set_device_share_policy(device_id, &policy)
         })
         .await
     {

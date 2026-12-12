@@ -26,11 +26,11 @@ use crate::enrichment_store::EnrichmentStore;
 use crate::{
     server::stream_track::stream_track,
     user::{
-        device::{DeviceRegistration, DeviceShareMode, DeviceSharePolicy},
+        device::{DeviceRegistration, DeviceSharePolicy},
         settings::UserSetting,
         sync_events::UserEvent,
         user_models::LikedContentType,
-        FullUserStore, Permission, UserRole,
+        FullUserStore, Permission,
     },
 };
 use simple_server::web::static_files::StaticDir;

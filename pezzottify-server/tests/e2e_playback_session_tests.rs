@@ -202,12 +202,7 @@ async fn put_share_policy(client: &TestClient, base_url: &str, device_id: u64, m
         .put(format!(
             "{base_url}/v1/user/devices/{device_id}/share_policy"
         ))
-        .json(&json!({
-            "mode": mode,
-            "allow_users": [],
-            "deny_users": [],
-            "allow_roles": []
-        }))
+        .json(&json!({ "mode": mode }))
         .send()
         .await
         .unwrap();
@@ -515,7 +510,7 @@ async fn share_policy_controls_visibility_for_other_users() {
     );
 
     // Owner shares the device with everyone.
-    put_share_policy(&client_a, &server.base_url, id_a, "allow_everyone").await;
+    put_share_policy(&client_a, &server.base_url, id_a, "everyone").await;
     let changed = wait_for_list_change(&mut ws_o, "policy_changed")
         .await
         .expect("other user must receive policy_changed");
@@ -563,13 +558,13 @@ async fn share_policy_controls_visibility_for_other_users() {
     assert_eq!(forwarded["payload"]["command"], "pause");
 
     // Revoking access removes the device from the other user's list.
-    put_share_policy(&client_a, &server.base_url, id_a, "deny_everyone").await;
+    put_share_policy(&client_a, &server.base_url, id_a, "only_me").await;
     let revoked = wait_for_list_change(&mut ws_o, "policy_changed")
         .await
         .expect("other user must be told about the revoked policy");
     assert!(
         !device_ids(&revoked["payload"]["devices"]).contains(&id_a),
-        "device must disappear after deny_everyone"
+        "device must disappear after only_me"
     );
 
     send(

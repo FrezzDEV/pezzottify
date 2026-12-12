@@ -2629,21 +2629,8 @@ class InteractorsModule {
             deviceId: Int,
             state: DeviceSharePolicyUiState
         ): DevicesScreenViewModel.DeviceSharePolicyResult {
-            fun parseIds(input: String): List<Int> = input
-                .split(",")
-                .map { it.trim() }
-                .filter { it.isNotEmpty() }
-                .mapNotNull { it.toIntOrNull() }
-
-            val allowRoles = mutableListOf<String>()
-            if (state.allowAdmin) allowRoles.add("admin")
-            if (state.allowRegular) allowRoles.add("regular")
-
             val request = com.lelloman.pezzottify.android.domain.remoteapi.request.DeviceSharePolicyRequest(
                 mode = state.mode,
-                allowUsers = if (state.mode == "custom") parseIds(state.allowUsers) else emptyList(),
-                allowRoles = if (state.mode == "custom") allowRoles else emptyList(),
-                denyUsers = if (state.mode == "custom") parseIds(state.denyUsers) else emptyList(),
             )
 
             return when (val response = remoteApiClient.updateDeviceSharePolicy(deviceId, request)) {

@@ -23,8 +23,14 @@ behaviour changes, change this file in the same commit.
   idle and the UI drives another device through commands. It is purely a client
   concept. A controller must not execute commands it receives, because it is
   not reporting any state that the sender could observe.
-- **Shared device**: a device whose owner set a share policy that lets other
-  users see it and control it. Visibility and control use the same policy.
+- **Share policy**: who besides the device itself can see and control it.
+  Visibility and control use the same policy. One of:
+  - `everyone`: every user, including the owner's other devices.
+  - `only_me` (default): only the owner's other devices.
+  - `never`: no other device, not even the owner's. The device does not appear
+    in their device lists, its state and queue are not relayed to them, and
+    they cannot command it or read its queue.
+- **Shared device**: a device of another user whose policy is `everyone`.
 
 ## Device identity
 
@@ -52,10 +58,12 @@ Related HTTP endpoints (own devices only):
 - `GET /v1/user/devices`: every registered device of the user, online or not,
   with its share policy.
 - `PUT /v1/user/devices/{device_id}/share_policy`: body
-  `{ "mode": "allow_everyone" | "deny_everyone" | "custom", "allow_users": [], "deny_users": [], "allow_roles": [] }`.
+  `{ "mode": "everyone" | "only_me" | "never" }`; the response has the same
+  shape. The earlier names are still accepted: `allow_everyone` means
+  `everyone`, `deny_everyone` and `custom` mean `only_me`.
   The server then pushes a `playback.device_list_changed` with change type
-  `policy_changed` to the owner and to every connected user, so users who lost
-  access drop the device too.
+  `policy_changed` to every connected device, so devices that lost access drop
+  the device too.
 
 The admin endpoint `GET /v1/admin/playback/sessions` returns a snapshot of all
 active device states.
@@ -159,7 +167,7 @@ shape is owned by the clients and documented in `docs/radio-playback.md` and
 | Type | Payload | When |
 |---|---|---|
 | `playback.welcome` | `{ device_id, devices: [ConnectedDevice], session: { active_devices: [DevicePlaybackInfo] } }` | Reply to hello. `active_devices` holds state, queue, `queue_version` and `context` for every device the recipient may see that currently has a session entry. |
-| `playback.device_list_changed` | `{ devices: [ConnectedDevice], change: { type, device_id } }` | A device connected, disconnected, started or stopped reporting, flipped between playing and paused, went stale, or its share policy changed. `type` is one of `connected`, `disconnected`, `started_playing`, `stopped_playing`, `playback_changed`, `stale`, `policy_changed`. Each recipient gets the list filtered for what they may see. |
+| `playback.device_list_changed` | `{ devices: [ConnectedDevice], change: { type, device_id } }` | A device connected, disconnected, started or stopped reporting, flipped between playing and paused, went stale, or its share policy changed. `type` is one of `connected`, `disconnected`, `started_playing`, `stopped_playing`, `playback_changed`, `stale`, `policy_changed`. Each recipient device gets the list filtered for what it may see. |
 | `playback.device_state` | `{ device_id, device_name, state }` | Relay of another device's `playback.state`. |
 | `playback.device_queue` | `{ device_id, queue, queue_version, context? }` | Relay of another device's `playback.queue_update`. |
 | `playback.device_stopped` | `{ device_id, reason }` | Another device sent the stop marker (`stopped`), disconnected (`disconnected`) or stopped reporting for 120 s (`stale`). |
@@ -239,8 +247,9 @@ and `playback.queue_update` if the queue changed.
   broadcasting `device_stopped` with reason `stale` and a
   `device_list_changed` with type `stale`.
 - Share policies are cached in memory per device and refreshed when the owner
-  changes them, so relaying a state does not hit the database. The default
-  policy is deny everyone, which short-circuits without any lookup.
+  changes them, so relaying a state does not hit the database.
+- Device lists are built per receiving device, since a `never` device appears
+  in its own list but not in its siblings'.
 
 ### Web
 

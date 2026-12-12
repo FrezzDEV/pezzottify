@@ -39,11 +39,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -151,10 +149,6 @@ fun DevicesScreen(
                             viewModel.exitRemoteMode()
                         },
                         onModeChange = { mode -> viewModel.updatePolicyMode(device.id, mode) },
-                        onAllowUsersChange = { text -> viewModel.updateAllowUsers(device.id, text) },
-                        onDenyUsersChange = { text -> viewModel.updateDenyUsers(device.id, text) },
-                        onAllowAdminChange = { enabled -> viewModel.updateAllowAdmin(device.id, enabled) },
-                        onAllowRegularChange = { enabled -> viewModel.updateAllowRegular(device.id, enabled) },
                         onSavePolicy = { viewModel.saveSharePolicy(device.id) },
                     )
                 }
@@ -168,10 +162,6 @@ fun DevicesScreen(
 private fun SharePolicyCard(
     state: DeviceSharePolicyUiState,
     onModeChange: (String) -> Unit,
-    onAllowUsersChange: (String) -> Unit,
-    onDenyUsersChange: (String) -> Unit,
-    onAllowAdminChange: (Boolean) -> Unit,
-    onAllowRegularChange: (Boolean) -> Unit,
     onSave: () -> Unit,
 ) {
     Card(
@@ -193,53 +183,17 @@ private fun SharePolicyCard(
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(
-                    selected = state.mode == "deny_everyone",
-                    onClick = { onModeChange("deny_everyone") },
-                )
-                Text(stringResource(R.string.deny_everyone))
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(
-                    selected = state.mode == "allow_everyone",
-                    onClick = { onModeChange("allow_everyone") },
-                )
-                Text(stringResource(R.string.allow_everyone))
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                RadioButton(
-                    selected = state.mode == "custom",
-                    onClick = { onModeChange("custom") },
-                )
-                Text(stringResource(R.string.custom))
-            }
-
-            if (state.mode == "custom") {
-                OutlinedTextField(
-                    value = state.allowUsers,
-                    onValueChange = onAllowUsersChange,
-                    label = { Text(stringResource(R.string.allow_users_ids)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = state.denyUsers,
-                    onValueChange = onDenyUsersChange,
-                    label = { Text(stringResource(R.string.deny_users_ids)) },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            listOf(
+                DeviceShareMode.EVERYONE to R.string.allow_everyone,
+                DeviceShareMode.ONLY_ME to R.string.allow_only_me,
+                DeviceShareMode.NEVER to R.string.share_never,
+            ).forEach { (mode, label) ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Checkbox(
-                        checked = state.allowAdmin,
-                        onCheckedChange = onAllowAdminChange,
+                    RadioButton(
+                        selected = state.mode == mode,
+                        onClick = { onModeChange(mode) },
                     )
-                    Text(stringResource(R.string.allow_admin))
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Checkbox(
-                        checked = state.allowRegular,
-                        onCheckedChange = onAllowRegularChange,
-                    )
-                    Text(stringResource(R.string.allow_regular))
+                    Text(stringResource(label))
                 }
             }
 
@@ -267,10 +221,6 @@ private fun DeviceCard(
     onControlDevice: () -> Unit,
     onDisconnectDevice: () -> Unit,
     onModeChange: (String) -> Unit,
-    onAllowUsersChange: (String) -> Unit,
-    onDenyUsersChange: (String) -> Unit,
-    onAllowAdminChange: (Boolean) -> Unit,
-    onAllowRegularChange: (Boolean) -> Unit,
     onSavePolicy: () -> Unit,
 ) {
     val borderColor = if (device.isThisDevice) {
@@ -567,10 +517,6 @@ private fun DeviceCard(
                     SharePolicyCard(
                         state = policyState,
                         onModeChange = onModeChange,
-                        onAllowUsersChange = onAllowUsersChange,
-                        onDenyUsersChange = onDenyUsersChange,
-                        onAllowAdminChange = onAllowAdminChange,
-                        onAllowRegularChange = onAllowRegularChange,
                         onSave = onSavePolicy,
                     )
                 }

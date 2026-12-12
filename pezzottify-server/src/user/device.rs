@@ -2,8 +2,6 @@ use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::time::SystemTime;
 
-use super::permissions::UserRole;
-
 // Validation constants
 pub const DEVICE_UUID_MIN_LEN: usize = 8;
 pub const DEVICE_UUID_MAX_LEN: usize = 64;
@@ -56,63 +54,49 @@ pub struct Device {
     pub last_seen: SystemTime,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Who can see and control a device's playback, besides the device itself.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum DeviceShareMode {
-    AllowEveryone,
-    DenyEveryone,
-    Custom,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DeviceSharePolicy {
-    pub mode: DeviceShareMode,
-    #[serde(default)]
-    pub allow_users: Vec<usize>,
-    #[serde(default)]
-    pub allow_roles: Vec<UserRole>,
-    #[serde(default)]
-    pub deny_users: Vec<usize>,
-}
-
-impl Default for DeviceSharePolicy {
-    fn default() -> Self {
-        Self::deny_everyone()
-    }
+pub enum DeviceSharePolicy {
+    /// Every user: the owner's other devices and other users' devices.
+    Everyone,
+    /// Only the owner's other devices.
+    #[default]
+    OnlyMe,
+    /// No one: not even the owner's other devices.
+    Never,
 }
 
 impl DeviceSharePolicy {
-    pub fn allow_everyone() -> Self {
-        Self {
-            mode: DeviceShareMode::AllowEveryone,
-            allow_users: Vec::new(),
-            allow_roles: Vec::new(),
-            deny_users: Vec::new(),
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Everyone => "everyone",
+            Self::OnlyMe => "only_me",
+            Self::Never => "never",
         }
     }
 
-    pub fn deny_everyone() -> Self {
-        Self {
-            mode: DeviceShareMode::DenyEveryone,
-            allow_users: Vec::new(),
-            allow_roles: Vec::new(),
-            deny_users: Vec::new(),
+    /// Parses a policy name. Also accepts the names of the earlier
+    /// mode-and-rules policy, still found in older databases and clients:
+    /// `allow_everyone` is `everyone`, while `deny_everyone` and `custom`
+    /// become `only_me`, which never shares more than they did.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "everyone" | "allow_everyone" => Some(Self::Everyone),
+            "only_me" | "deny_everyone" | "custom" => Some(Self::OnlyMe),
+            "never" => Some(Self::Never),
+            _ => None,
         }
     }
 
-    pub fn validate(&self) -> Result<()> {
-        match self.mode {
-            DeviceShareMode::AllowEveryone | DeviceShareMode::DenyEveryone => {
-                if !self.allow_users.is_empty()
-                    || !self.allow_roles.is_empty()
-                    || !self.deny_users.is_empty()
-                {
-                    bail!("everyone mode cannot include allow/deny rules");
-                }
-            }
-            DeviceShareMode::Custom => {}
-        }
-        Ok(())
+    /// Whether another user can see the device.
+    pub fn shared_with_other_users(&self) -> bool {
+        matches!(self, Self::Everyone)
+    }
+
+    /// Whether the owner's other devices can see the device.
+    pub fn shared_with_own_devices(&self) -> bool {
+        !matches!(self, Self::Never)
     }
 }
 
@@ -329,32 +313,27 @@ mod tests {
     }
 
     #[test]
-    fn device_share_policy_validate_rejects_rules_with_everyone_modes() {
-        let policy = DeviceSharePolicy {
-            mode: DeviceShareMode::AllowEveryone,
-            allow_users: vec![1],
-            allow_roles: vec![UserRole::Admin],
-            deny_users: vec![],
-        };
-        assert!(policy.validate().is_err());
-
-        let policy = DeviceSharePolicy {
-            mode: DeviceShareMode::DenyEveryone,
-            allow_users: vec![],
-            allow_roles: vec![],
-            deny_users: vec![2],
-        };
-        assert!(policy.validate().is_err());
-    }
-
-    #[test]
-    fn device_share_policy_validate_allows_custom_rules() {
-        let policy = DeviceSharePolicy {
-            mode: DeviceShareMode::Custom,
-            allow_users: vec![1],
-            allow_roles: vec![UserRole::Admin],
-            deny_users: vec![2],
-        };
-        assert!(policy.validate().is_ok());
+    fn device_share_policy_parses_current_and_legacy_names() {
+        for policy in [
+            DeviceSharePolicy::Everyone,
+            DeviceSharePolicy::OnlyMe,
+            DeviceSharePolicy::Never,
+        ] {
+            assert_eq!(DeviceSharePolicy::parse(policy.as_str()), Some(policy));
+        }
+        assert_eq!(
+            DeviceSharePolicy::parse("allow_everyone"),
+            Some(DeviceSharePolicy::Everyone)
+        );
+        assert_eq!(
+            DeviceSharePolicy::parse("deny_everyone"),
+            Some(DeviceSharePolicy::OnlyMe)
+        );
+        assert_eq!(
+            DeviceSharePolicy::parse("custom"),
+            Some(DeviceSharePolicy::OnlyMe)
+        );
+        assert_eq!(DeviceSharePolicy::parse("nobody"), None);
+        assert_eq!(DeviceSharePolicy::default(), DeviceSharePolicy::OnlyMe);
     }
 }

@@ -565,6 +565,54 @@ pub trait PushRegistrationStore: Send + Sync {
     }
 }
 
+/// Most impressions one user, and one of their devices, contribute per day.
+pub const IMPRESSION_USER_DAILY_BUDGET: i64 = 500;
+pub const IMPRESSION_DEVICE_DAILY_BUDGET: i64 = 200;
+
+/// Validated views of artist, album and track pages: at most one per user,
+/// device, item and day, within daily budgets. They feed local popularity.
+///
+/// They live in user.db, not in the search index, because they record what
+/// people did and cannot be derived from anything else (see docs/backup.md).
+pub trait ImpressionStore: Send + Sync {
+    /// Record an impression on `date` (YYYYMMDD). Returns true only when it
+    /// counts: not a repeat of the same user, device, item and day, and within
+    /// the daily budgets.
+    fn record_impression(
+        &self,
+        item_id: &str,
+        item_type: crate::search::HashedItemType,
+        source: crate::search::ImpressionSource,
+        date: i64,
+    ) -> Result<bool> {
+        let _ = (item_id, item_type, source, date);
+        Ok(false)
+    }
+
+    /// Impressions per item from `min_date` (YYYYMMDD) on.
+    fn impression_totals(
+        &self,
+        min_date: i64,
+    ) -> Result<std::collections::HashMap<(String, crate::search::HashedItemType), u64>> {
+        let _ = min_date;
+        Ok(std::collections::HashMap::new())
+    }
+
+    /// Delete impressions before `before_date` (YYYYMMDD). Returns the number of
+    /// daily item counts deleted.
+    fn prune_impressions(&self, before_date: i64) -> Result<usize> {
+        let _ = before_date;
+        Ok(0)
+    }
+
+    /// Add impressions moved from elsewhere, skipping any already present, so
+    /// an interrupted move can simply run again.
+    fn import_impressions(&self, impressions: &crate::search::LegacyImpressions) -> Result<()> {
+        let _ = impressions;
+        anyhow::bail!("Impressions are not supported")
+    }
+}
+
 /// Combined trait for user storage with bandwidth, listening tracking, settings, devices, events, and notifications
 pub trait FullUserStore:
     UserStore
@@ -575,6 +623,7 @@ pub trait FullUserStore:
     + UserEventStore
     + NotificationStore
     + PushRegistrationStore
+    + ImpressionStore
 {
 }
 
@@ -587,7 +636,8 @@ impl<
             + DeviceStore
             + UserEventStore
             + NotificationStore
-            + PushRegistrationStore,
+            + PushRegistrationStore
+            + ImpressionStore,
     > FullUserStore for T
 {
 }

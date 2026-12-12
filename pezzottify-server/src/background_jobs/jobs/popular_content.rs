@@ -272,9 +272,10 @@ impl PopularContentJob {
         }
 
         let impression_min_date = self.compute_impression_min_date();
-        let impressions = search_db
-            .run_blocking(DbPriority::Background, move |search_vault| {
-                Ok(search_vault.get_impression_totals(impression_min_date))
+        let impressions = ctx
+            .user_db
+            .run_blocking(DbPriority::Background, move |store| {
+                store.impression_totals(impression_min_date)
             })
             .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
 
@@ -285,10 +286,16 @@ impl PopularContentJob {
         let items = Self::local_popularity_items(&plays, &impressions);
         let scored = items.len();
         let prune_date = self.compute_impression_prune_date();
-        let pruned = search_db
+        search_db
             .run_blocking(DbPriority::Background, move |search_vault| {
                 search_vault.replace_popularity(&items);
-                Ok(search_vault.prune_impressions(prune_date))
+                Ok(())
+            })
+            .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
+        let pruned = ctx
+            .user_db
+            .run_blocking(DbPriority::Background, move |store| {
+                store.prune_impressions(prune_date)
             })
             .map_err(|e| JobError::ExecutionFailed(e.to_string()))?;
         info!(

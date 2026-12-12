@@ -15,6 +15,30 @@ pub struct ImpressionSource {
     pub device_id: Option<usize>,
 }
 
+/// Impressions an older search index still holds, being moved to user.db.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyImpressions {
+    pub daily: Vec<LegacyDailyImpressions>,
+    pub events: Vec<LegacyImpressionEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyDailyImpressions {
+    pub item_id: String,
+    pub item_type: String,
+    pub date: i64,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyImpressionEvent {
+    pub user_id: i64,
+    pub device_id: i64,
+    pub item_id: String,
+    pub item_type: String,
+    pub date: i64,
+}
+
 #[derive(Debug, Clone, Eq, Serialize)]
 pub struct SearchResult {
     pub item_type: HashedItemType,
@@ -193,35 +217,6 @@ pub trait SearchVault: Send + Sync {
     /// Get statistics about the search index.
     fn get_stats(&self) -> SearchVaultStats;
 
-    /// Record an impression after applying source-level idempotency and budgets.
-    /// Returns true only when the event contributes to trusted aggregates.
-    fn record_impression(
-        &self,
-        item_id: &str,
-        item_type: HashedItemType,
-        source: ImpressionSource,
-    ) -> bool;
-
-    /// Get total impressions for all items within a date range.
-    /// Returns a map of (item_id, item_type) -> total impression count.
-    ///
-    /// # Arguments
-    /// * `min_date` - Minimum date in YYYYMMDD format
-    fn get_impression_totals(
-        &self,
-        min_date: i64,
-    ) -> std::collections::HashMap<(String, HashedItemType), u64>;
-
-    /// Prune old impression records.
-    /// Deletes records older than the specified date.
-    ///
-    /// # Arguments
-    /// * `before_date` - Date threshold in YYYYMMDD format
-    ///
-    /// # Returns
-    /// Number of records deleted
-    fn prune_impressions(&self, before_date: i64) -> usize;
-
     /// Update availability status for items in the search index.
     ///
     /// # Arguments
@@ -341,26 +336,6 @@ impl SearchVault for NoopSearchVault {
         }
     }
 
-    fn record_impression(
-        &self,
-        _item_id: &str,
-        _item_type: HashedItemType,
-        _source: ImpressionSource,
-    ) -> bool {
-        false
-    }
-
-    fn get_impression_totals(
-        &self,
-        _min_date: i64,
-    ) -> std::collections::HashMap<(String, HashedItemType), u64> {
-        std::collections::HashMap::new()
-    }
-
-    fn prune_impressions(&self, _before_date: i64) -> usize {
-        0
-    }
-
     fn update_availability(&self, _items: &[(String, HashedItemType, bool)]) {}
 }
 
@@ -427,26 +402,6 @@ impl<T: SearchVault + ?Sized> SearchVault for std::sync::Arc<T> {
 
     fn get_stats(&self) -> SearchVaultStats {
         (**self).get_stats()
-    }
-
-    fn record_impression(
-        &self,
-        item_id: &str,
-        item_type: HashedItemType,
-        source: ImpressionSource,
-    ) -> bool {
-        (**self).record_impression(item_id, item_type, source)
-    }
-
-    fn get_impression_totals(
-        &self,
-        min_date: i64,
-    ) -> std::collections::HashMap<(String, HashedItemType), u64> {
-        (**self).get_impression_totals(min_date)
-    }
-
-    fn prune_impressions(&self, before_date: i64) -> usize {
-        (**self).prune_impressions(before_date)
     }
 
     fn update_availability(&self, items: &[(String, HashedItemType, bool)]) {

@@ -235,11 +235,15 @@ async fn post_impression(
         user_id: session.user_id,
         device_id: session.device_id,
     };
+    let today = chrono::Utc::now()
+        .format("%Y%m%d")
+        .to_string()
+        .parse::<i64>()
+        .unwrap_or(0);
     if let Err(error) = database
-        .search_write
-        .run(DbPriority::Interactive, move |search_vault| {
-            search_vault.record_impression(&item_id, item_type, source);
-            Ok(())
+        .user_store
+        .run(DbPriority::Interactive, move |user_store| {
+            user_store.record_impression(&item_id, item_type, source, today)
         })
         .await
     {

@@ -752,6 +752,39 @@ const PUSH_REGISTRATIONS_TABLE_V_16: Table = Table {
     indices: &[("idx_push_registrations_user", "user_id, created_at")],
 };
 
+/// V 17: item impressions, moved here from the search index. One daily count
+/// per item, and one row per counted user, device, item and day for budgets
+/// and idempotency. No foreign keys: a device id of -1 means "no device".
+const ITEM_IMPRESSIONS_TABLE_V_17: Table = Table {
+    name: "item_impressions",
+    columns: &[
+        sqlite_column!("item_id", &SqlType::Text, non_null = true),
+        sqlite_column!("item_type", &SqlType::Text, non_null = true),
+        // YYYYMMDD
+        sqlite_column!("date", &SqlType::Integer, non_null = true),
+        sqlite_column!("impression_count", &SqlType::Integer, non_null = true),
+    ],
+    unique_constraints: &[&["item_id", "item_type", "date"]],
+    indices: &[("idx_item_impressions_date", "date")],
+};
+
+const ITEM_IMPRESSION_EVENTS_TABLE_V_17: Table = Table {
+    name: "item_impression_events",
+    columns: &[
+        sqlite_column!("user_id", &SqlType::Integer, non_null = true),
+        sqlite_column!("device_id", &SqlType::Integer, non_null = true),
+        sqlite_column!("item_id", &SqlType::Text, non_null = true),
+        sqlite_column!("item_type", &SqlType::Text, non_null = true),
+        // YYYYMMDD
+        sqlite_column!("date", &SqlType::Integer, non_null = true),
+    ],
+    unique_constraints: &[&["user_id", "device_id", "item_id", "item_type", "date"]],
+    indices: &[
+        ("idx_item_impression_events_user_date", "user_id, date"),
+        ("idx_item_impression_events_date", "date"),
+    ],
+};
+
 /// V 8
 /// Auth token table with device_id foreign key
 const AUTH_TOKEN_TABLE_V_8: Table = Table {
@@ -1246,6 +1279,36 @@ pub const VERSIONED_SCHEMAS: &[VersionedSchema] = &[
             Ok(())
         }),
     },
+    // V17: item impressions, moved from the derivable search index.
+    VersionedSchema {
+        version: 17,
+        tables: &[
+            USER_TABLE_V_12,
+            LIKED_CONTENT_TABLE_V_2,
+            AUTH_TOKEN_TABLE_V_15,
+            USER_PASSWORD_CREDENTIALS_V_0,
+            USER_PLAYLIST_TABLE_V_3,
+            USER_PLAYLIST_TRACKS_TABLE_V_3,
+            USER_ROLE_TABLE_V_4,
+            USER_EXTRA_PERMISSION_TABLE_V_4,
+            BANDWIDTH_USAGE_TABLE_V_5,
+            LISTENING_EVENTS_TABLE_V_6,
+            USER_SETTINGS_TABLE_V_7,
+            DEVICE_TABLE_V_8,
+            USER_EVENTS_TABLE_V_14,
+            USER_NOTIFICATIONS_TABLE_V_11,
+            DEVICE_SHARE_POLICY_TABLE_V_13,
+            DEVICE_SHARE_RULE_TABLE_V_13,
+            PUSH_REGISTRATIONS_TABLE_V_16,
+            ITEM_IMPRESSIONS_TABLE_V_17,
+            ITEM_IMPRESSION_EVENTS_TABLE_V_17,
+        ],
+        migration: Some(|conn: &Connection| {
+            ITEM_IMPRESSIONS_TABLE_V_17.create(conn)?;
+            ITEM_IMPRESSION_EVENTS_TABLE_V_17.create(conn)?;
+            Ok(())
+        }),
+    },
 ];
 
 /// A random A-z0-9 string
@@ -1581,4 +1644,5 @@ include!("sqlite_devices.rs");
 include!("sqlite_events.rs");
 include!("sqlite_notifications.rs");
 include!("sqlite_push.rs");
+include!("sqlite_impressions.rs");
 include!("sqlite_user_store_tests.rs");

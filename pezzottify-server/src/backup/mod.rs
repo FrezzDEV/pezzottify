@@ -1,3 +1,4 @@
+pub mod classification;
 pub mod db_registry;
 
 pub use db_registry::DbRegistry;

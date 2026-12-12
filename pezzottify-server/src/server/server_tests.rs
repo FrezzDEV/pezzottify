@@ -232,26 +232,6 @@ mod tests {
             }
         }
 
-        fn record_impression(
-            &self,
-            _item_id: &str,
-            _item_type: HashedItemType,
-            _source: crate::search::ImpressionSource,
-        ) -> bool {
-            false
-        }
-
-        fn get_impression_totals(
-            &self,
-            _min_date: i64,
-        ) -> std::collections::HashMap<(String, HashedItemType), u64> {
-            std::collections::HashMap::new()
-        }
-
-        fn prune_impressions(&self, _before_date: i64) -> usize {
-            0
-        }
-
         fn update_availability(&self, _items: &[(String, HashedItemType, bool)]) {}
     }
 
@@ -898,6 +878,7 @@ mod tests {
     }
 
     impl crate::user::PushRegistrationStore for InMemoryUserStore {}
+    impl crate::user::ImpressionStore for InMemoryUserStore {}
 
     impl crate::user::UserEventStore for InMemoryUserStore {
         fn append_event(

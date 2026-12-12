@@ -16,9 +16,9 @@ use super::levenshtein::Vocabulary;
 use super::quick_rank::{self, QuickCandidate, QuickRankWeights};
 use super::row_layout;
 use super::{
-    CandidateCoordinator, CandidateDelivery, HashedItemType, ImpressionSource, IndexState,
-    ProviderEvidence, RankedCandidate, SearchIndexItem, SearchResult, SearchVault,
-    SearchVaultStats,
+    CandidateCoordinator, CandidateDelivery, HashedItemType, IndexState, LegacyDailyImpressions,
+    LegacyImpressionEvent, LegacyImpressions, ProviderEvidence, RankedCandidate, SearchIndexItem,
+    SearchResult, SearchVault, SearchVaultStats,
 };
 use crate::catalog_store::{CatalogStore, SearchableContentType};
 use anyhow::{bail, Result};
@@ -126,9 +126,6 @@ struct PreparedSearchDocument {
     extra_text: String,
     is_available: bool,
 }
-
-const IMPRESSION_USER_DAILY_BUDGET: i64 = 500;
-const IMPRESSION_DEVICE_DAILY_BUDGET: i64 = 200;
 
 /// FTS5 search vault with Levenshtein-based typo correction.
 ///
@@ -897,34 +894,6 @@ impl Fts5LevenshteinSearchVault {
                 available_rowid INTEGER NOT NULL,
                 PRIMARY KEY (item_id, item_type)
             );
-        "#,
-        )?;
-
-        // Create item_impressions table for tracking page views
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS item_impressions (
-                item_id TEXT NOT NULL,
-                item_type TEXT NOT NULL,
-                date INTEGER NOT NULL,
-                impression_count INTEGER NOT NULL DEFAULT 1,
-                PRIMARY KEY (item_id, item_type, date)
-            );
-            CREATE INDEX IF NOT EXISTS idx_impressions_date ON item_impressions(date);
-            CREATE INDEX IF NOT EXISTS idx_impressions_item ON item_impressions(item_id, item_type);
-
-            CREATE TABLE IF NOT EXISTS item_impression_events (
-                user_id INTEGER NOT NULL,
-                device_id INTEGER NOT NULL,
-                item_id TEXT NOT NULL,
-                item_type TEXT NOT NULL,
-                date INTEGER NOT NULL,
-                PRIMARY KEY (user_id, device_id, item_id, item_type, date)
-            );
-            CREATE INDEX IF NOT EXISTS idx_impression_events_user_date
-                ON item_impression_events(user_id, date);
-            CREATE INDEX IF NOT EXISTS idx_impression_events_device_date
-                ON item_impression_events(user_id, device_id, date);
         "#,
         )?;
 
@@ -2151,149 +2120,54 @@ impl Fts5LevenshteinSearchVault {
         }
     }
 
-    /// Record a validated impression with daily per-user/per-device budgets and
-    /// one contribution per source/entity/day.
-    pub fn record_impression(
-        &self,
-        item_id: &str,
-        item_type: HashedItemType,
-        source: ImpressionSource,
-    ) -> bool {
-        let mut conn = self.write_conn.lock().unwrap();
-        let today = chrono::Utc::now()
-            .format("%Y%m%d")
-            .to_string()
-            .parse::<i64>()
-            .unwrap_or(0);
-        let type_str = Self::item_type_to_str(&item_type);
-        let device_id = source.device_id.map(|id| id as i64).unwrap_or(-1);
-        let transaction = match conn.transaction() {
-            Ok(transaction) => transaction,
-            Err(error) => {
-                warn!("Failed to start impression transaction: {error}");
-                return false;
-            }
-        };
-        let result = (|| -> rusqlite::Result<bool> {
-            let user_count: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM item_impression_events WHERE user_id = ?1 AND date = ?2",
-                rusqlite::params![source.user_id as i64, today],
-                |row| row.get(0),
-            )?;
-            let device_count: i64 = transaction.query_row(
-                "SELECT COUNT(*) FROM item_impression_events
-                 WHERE user_id = ?1 AND device_id = ?2 AND date = ?3",
-                rusqlite::params![source.user_id as i64, device_id, today],
-                |row| row.get(0),
-            )?;
-            if user_count >= IMPRESSION_USER_DAILY_BUDGET
-                || device_count >= IMPRESSION_DEVICE_DAILY_BUDGET
-            {
-                return Ok(false);
-            }
-
-            let inserted = transaction.execute(
-                "INSERT OR IGNORE INTO item_impression_events
-                 (user_id, device_id, item_id, item_type, date) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![source.user_id as i64, device_id, item_id, type_str, today],
-            )?;
-            if inserted == 0 {
-                return Ok(false);
-            }
-            transaction.execute(
-                "INSERT INTO item_impressions (item_id, item_type, date, impression_count)
-                 VALUES (?1, ?2, ?3, 1)
-                 ON CONFLICT(item_id, item_type, date)
-                 DO UPDATE SET impression_count = impression_count + 1",
-                rusqlite::params![item_id, type_str, today],
-            )?;
-            Ok(true)
-        })();
-
-        match result {
-            Ok(recorded) => {
-                if let Err(error) = transaction.commit() {
-                    warn!("Failed to commit impression transaction: {error}");
-                    false
-                } else {
-                    recorded
-                }
-            }
-            Err(error) => {
-                warn!("Failed to record impression: {error}");
-                false
-            }
-        }
-    }
-
-    /// Get total impressions for all items within a date range.
-    /// Returns a map of (item_id, item_type) -> total impression count.
-    pub fn get_impression_totals(
-        &self,
-        min_date: i64,
-    ) -> std::collections::HashMap<(String, HashedItemType), u64> {
-        let conn = self.read_conn.lock().unwrap();
-        let mut totals = std::collections::HashMap::new();
-
-        let mut stmt = match conn.prepare(
-            "SELECT item_id, item_type, SUM(impression_count) as total
-             FROM item_impressions
-             WHERE date >= ?
-             GROUP BY item_id, item_type",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                warn!("Failed to prepare impression totals query: {}", e);
-                return totals;
-            }
-        };
-
-        let rows = match stmt.query_map([min_date], |row| {
-            let item_id: String = row.get(0)?;
-            let item_type_str: String = row.get(1)?;
-            let total: i64 = row.get(2)?;
-            Ok((item_id, item_type_str, total))
-        }) {
-            Ok(r) => r,
-            Err(e) => {
-                warn!("Failed to query impression totals: {}", e);
-                return totals;
-            }
-        };
-
-        for row in rows.flatten() {
-            let (item_id, item_type_str, total) = row;
-            if let Some(item_type) = Self::str_to_item_type(&item_type_str) {
-                totals.insert((item_id, item_type), total as u64);
-            }
-        }
-
-        totals
-    }
-
-    /// Prune old impression records.
-    /// Deletes records older than the specified date (in YYYYMMDD format).
-    pub fn prune_impressions(&self, before_date: i64) -> usize {
+    /// Impressions this index still holds from before they moved to user.db,
+    /// or None once they are gone. Pass them to the user store's
+    /// `import_impressions`, then call `drop_legacy_impressions`.
+    pub fn legacy_impressions(&self) -> Result<Option<LegacyImpressions>> {
         let conn = self.write_conn.lock().unwrap();
-        let event_result = conn.execute(
-            "DELETE FROM item_impression_events WHERE date < ?",
-            [before_date],
-        );
-        match conn.execute("DELETE FROM item_impressions WHERE date < ?", [before_date]) {
-            Ok(count) => {
-                if let Err(error) = event_result {
-                    warn!("Failed to prune impression source records: {error}");
-                }
-                if count > 0 {
-                    info!("Pruned {} old impression records", count);
-                }
-                count
-            }
-            Err(e) => {
-                warn!("Failed to prune impressions: {}", e);
-                0
-            }
+        if !Self::table_exists(&conn, "item_impressions")? {
+            return Ok(None);
         }
+        let daily = conn
+            .prepare("SELECT item_id, item_type, date, impression_count FROM item_impressions")?
+            .query_map([], |row| {
+                Ok(LegacyDailyImpressions {
+                    item_id: row.get(0)?,
+                    item_type: row.get(1)?,
+                    date: row.get(2)?,
+                    count: row.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let events = if Self::table_exists(&conn, "item_impression_events")? {
+            conn.prepare(
+                "SELECT user_id, device_id, item_id, item_type, date FROM item_impression_events",
+            )?
+            .query_map([], |row| {
+                Ok(LegacyImpressionEvent {
+                    user_id: row.get(0)?,
+                    device_id: row.get(1)?,
+                    item_id: row.get(2)?,
+                    item_type: row.get(3)?,
+                    date: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        Ok(Some(LegacyImpressions { daily, events }))
+    }
+
+    /// Drop the impression tables once their rows are safely in user.db, so the
+    /// search index holds only data it can rebuild.
+    pub fn drop_legacy_impressions(&self) -> Result<()> {
+        let conn = self.write_conn.lock().unwrap();
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS item_impression_events;
+             DROP TABLE IF EXISTS item_impressions;",
+        )?;
+        Ok(())
     }
 
     /// Update availability status for items.
@@ -3537,26 +3411,6 @@ impl SearchVault for Fts5LevenshteinSearchVault {
         }
     }
 
-    fn record_impression(
-        &self,
-        item_id: &str,
-        item_type: HashedItemType,
-        source: ImpressionSource,
-    ) -> bool {
-        Fts5LevenshteinSearchVault::record_impression(self, item_id, item_type, source)
-    }
-
-    fn get_impression_totals(
-        &self,
-        min_date: i64,
-    ) -> std::collections::HashMap<(String, HashedItemType), u64> {
-        Fts5LevenshteinSearchVault::get_impression_totals(self, min_date)
-    }
-
-    fn prune_impressions(&self, before_date: i64) -> usize {
-        Fts5LevenshteinSearchVault::prune_impressions(self, before_date)
-    }
-
     fn update_availability(&self, items: &[(String, HashedItemType, bool)]) {
         Fts5LevenshteinSearchVault::update_availability(self, items)
     }
@@ -4764,186 +4618,47 @@ mod tests {
     }
 
     #[test]
-    fn test_record_impression() {
+    fn legacy_impressions_are_handed_over_then_dropped() {
         let temp_dir = TempDir::new().unwrap();
         let db_path = temp_dir.path().join("search.db");
-
         let vault =
             Fts5LevenshteinSearchVault::new_lazy(&db_path, &crate::backup::DbRegistry::new())
                 .unwrap();
-
-        let first_device = ImpressionSource {
-            user_id: 1,
-            device_id: Some(10),
-        };
-        let second_device = ImpressionSource {
-            user_id: 1,
-            device_id: Some(11),
-        };
-        assert!(vault.record_impression("artist1", HashedItemType::Artist, first_device));
-        assert!(!vault.record_impression("artist1", HashedItemType::Artist, first_device));
-        assert!(vault.record_impression("artist1", HashedItemType::Artist, second_device));
-        assert!(vault.record_impression("album1", HashedItemType::Album, first_device));
-
-        // Verify they were recorded
-        let conn = Connection::open(&db_path).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT impression_count FROM item_impressions WHERE item_id = 'artist1' AND item_type = 'artist'",
-                [],
-                |row| row.get(0),
+        assert_eq!(vault.legacy_impressions().unwrap(), None);
+        {
+            let conn = vault.write_conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE item_impressions (item_id TEXT, item_type TEXT, date INTEGER,
+                     impression_count INTEGER, PRIMARY KEY (item_id, item_type, date));
+                 CREATE TABLE item_impression_events (user_id INTEGER, device_id INTEGER,
+                     item_id TEXT, item_type TEXT, date INTEGER);
+                 INSERT INTO item_impressions VALUES ('a1', 'artist', 20251201, 3);
+                 INSERT INTO item_impression_events VALUES (1, -1, 'a1', 'artist', 20251201);",
             )
             .unwrap();
-        assert_eq!(count, 2);
-
-        let count: i64 = conn
-            .query_row(
-                "SELECT impression_count FROM item_impressions WHERE item_id = 'album1' AND item_type = 'album'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-    }
-
-    #[test]
-    fn test_impression_daily_budgets() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("search.db");
-        let vault =
-            Fts5LevenshteinSearchVault::new_lazy(&db_path, &crate::backup::DbRegistry::new())
-                .unwrap();
-        let today = chrono::Utc::now()
-            .format("%Y%m%d")
-            .to_string()
-            .parse::<i64>()
-            .unwrap();
-
-        {
-            let mut conn = vault.write_conn.lock().unwrap();
-            let transaction = conn.transaction().unwrap();
-            for index in 0..IMPRESSION_DEVICE_DAILY_BUDGET {
-                transaction
-                    .execute(
-                        "INSERT INTO item_impression_events
-                         (user_id, device_id, item_id, item_type, date)
-                         VALUES (1, 10, ?1, 'track', ?2)",
-                        rusqlite::params![format!("device-item-{index}"), today],
-                    )
-                    .unwrap();
-            }
-            for index in 0..IMPRESSION_USER_DAILY_BUDGET {
-                let device_id = 20 + index / IMPRESSION_DEVICE_DAILY_BUDGET;
-                transaction
-                    .execute(
-                        "INSERT INTO item_impression_events
-                         (user_id, device_id, item_id, item_type, date)
-                         VALUES (2, ?1, ?2, 'track', ?3)",
-                        rusqlite::params![device_id, format!("user-item-{index}"), today],
-                    )
-                    .unwrap();
-            }
-            transaction.commit().unwrap();
         }
 
-        assert!(!vault.record_impression(
-            "over-device-budget",
-            HashedItemType::Track,
-            ImpressionSource {
-                user_id: 1,
-                device_id: Some(10),
-            },
-        ));
-        assert!(!vault.record_impression(
-            "over-user-budget",
-            HashedItemType::Track,
-            ImpressionSource {
-                user_id: 2,
-                device_id: Some(99),
-            },
-        ));
-        assert!(vault.get_impression_totals(today).is_empty());
-    }
-
-    #[test]
-    fn test_get_impression_totals() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("search.db");
-
-        let vault =
-            Fts5LevenshteinSearchVault::new_lazy(&db_path, &crate::backup::DbRegistry::new())
-                .unwrap();
-
-        // Insert impressions with different dates directly
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute(
-                "INSERT INTO item_impressions (item_id, item_type, date, impression_count) VALUES ('a1', 'artist', 20250101, 10)",
-                [],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO item_impressions (item_id, item_type, date, impression_count) VALUES ('a1', 'artist', 20250102, 5)",
-                [],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO item_impressions (item_id, item_type, date, impression_count) VALUES ('a2', 'album', 20250101, 3)",
-                [],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO item_impressions (item_id, item_type, date, impression_count) VALUES ('a3', 'track', 20241201, 100)",
-                [],
-            ).unwrap();
-        }
-
-        // Get totals from 2025-01-01 onwards
-        let totals = vault.get_impression_totals(20250101);
-
+        let legacy = vault.legacy_impressions().unwrap().unwrap();
         assert_eq!(
-            totals.get(&("a1".to_string(), HashedItemType::Artist)),
-            Some(&15)
+            legacy.daily,
+            vec![LegacyDailyImpressions {
+                item_id: "a1".into(),
+                item_type: "artist".into(),
+                date: 20251201,
+                count: 3,
+            }]
         );
-        assert_eq!(
-            totals.get(&("a2".to_string(), HashedItemType::Album)),
-            Some(&3)
-        );
-        // a3 should not be included (date is before min_date)
-        assert_eq!(totals.get(&("a3".to_string(), HashedItemType::Track)), None);
-    }
+        assert_eq!(legacy.events.len(), 1);
+        assert_eq!(legacy.events[0].device_id, -1);
 
-    #[test]
-    fn test_prune_impressions() {
-        let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("search.db");
-
+        vault.drop_legacy_impressions().unwrap();
+        assert_eq!(vault.legacy_impressions().unwrap(), None);
+        // A restart does not bring them back.
+        drop(vault);
         let vault =
             Fts5LevenshteinSearchVault::new_lazy(&db_path, &crate::backup::DbRegistry::new())
                 .unwrap();
-
-        // Insert impressions with different dates
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute(
-                "INSERT INTO item_impressions (item_id, item_type, date, impression_count) VALUES ('a1', 'artist', 20240101, 10)",
-                [],
-            ).unwrap();
-            conn.execute(
-                "INSERT INTO item_impressions (item_id, item_type, date, impression_count) VALUES ('a2', 'artist', 20250101, 5)",
-                [],
-            ).unwrap();
-        }
-
-        // Prune old impressions (before 2025)
-        let pruned = vault.prune_impressions(20250101);
-        assert_eq!(pruned, 1);
-
-        // Verify only newer record remains
-        let conn = Connection::open(&db_path).unwrap();
-        let count: i64 = conn
-            .query_row("SELECT COUNT(*) FROM item_impressions", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(vault.legacy_impressions().unwrap(), None);
     }
 
     #[test]

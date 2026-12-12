@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fmt::Debug, path::PathBuf};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, level_filters::LevelFilter};
+use tracing::{error, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::EnvFilter;
 
 // Import modules from the library crate
@@ -254,36 +254,64 @@ async fn run() -> Result<()> {
 
     // Create search vault early so it can be shared with job scheduler
     // Use lazy initialization for fast startup, then build index in background
-    let search_vault: Box<dyn pezzottify_server::search::SearchVault> =
-        match app_config.search.engine.as_str() {
-            "noop" => {
-                info!("Search disabled (noop engine)");
-                Box::new(NoopSearchVault)
-            }
-            _ => {
-                info!(
-                    "Initializing search vault (engine: {})...",
-                    app_config.search.engine
-                );
-                let vault = Arc::new(Fts5LevenshteinSearchVault::new_lazy(
-                    &app_config.search_db_path(),
-                    &db_registry,
-                )?);
+    let search_vault: Box<dyn pezzottify_server::search::SearchVault> = match app_config
+        .search
+        .engine
+        .as_str()
+    {
+        "noop" => {
+            info!("Search disabled (noop engine)");
+            Box::new(NoopSearchVault)
+        }
+        _ => {
+            info!(
+                "Initializing search vault (engine: {})...",
+                app_config.search.engine
+            );
+            let vault = Arc::new(Fts5LevenshteinSearchVault::new_lazy(
+                &app_config.search_db_path(),
+                &db_registry,
+            )?);
 
-                if app_config.search.build_on_start {
-                    // Build or migrate the full index without interrupting queries.
-                    // A legacy index remains active until the enriched side-build
-                    // validates and is atomically swapped into place.
-                    vault.start_background_build(catalog_store.clone() as Arc<dyn CatalogStore>);
-                    info!("Search vault ready (background full-catalog indexing enabled)");
-                } else {
-                    info!("Search vault ready (background index build disabled)");
+            // Impressions used to live in the search index; they are user
+            // data, so they move to user.db once and the index keeps only
+            // what it can rebuild (docs/backup.md).
+            // A failure is retried on the next start; it must not keep
+            // the server down.
+            let moved = vault.legacy_impressions().and_then(|legacy| {
+                let Some(legacy) = legacy else {
+                    return Ok(None);
+                };
+                use pezzottify_server::user::ImpressionStore;
+                user_store.import_impressions(&legacy)?;
+                vault.drop_legacy_impressions()?;
+                Ok(Some((legacy.daily.len(), legacy.events.len())))
+            });
+            match moved {
+                Ok(Some((daily, events))) => info!(
+                    daily,
+                    events, "Moved impressions from the search index to user.db"
+                ),
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%error, "Moving impressions to user.db failed; retrying on next start")
                 }
-
-                // Box the Arc directly - SearchVault is implemented for Arc<T>
-                Box::new(vault)
             }
-        };
+
+            if app_config.search.build_on_start {
+                // Build or migrate the full index without interrupting queries.
+                // A legacy index remains active until the enriched side-build
+                // validates and is atomically swapped into place.
+                vault.start_background_build(catalog_store.clone() as Arc<dyn CatalogStore>);
+                info!("Search vault ready (background full-catalog indexing enabled)");
+            } else {
+                info!("Search vault ready (background index build disabled)");
+            }
+
+            // Box the Arc directly - SearchVault is implemented for Arc<T>
+            Box::new(vault)
+        }
+    };
     // SearchVault is internally thread-safe - no external Mutex needed
     let guarded_search_vault: GuardedSearchVault = std::sync::Arc::from(search_vault);
 

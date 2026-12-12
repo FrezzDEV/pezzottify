@@ -13,6 +13,120 @@ mod tests {
         (store, temp_dir)
     }
 
+    fn impression(user_id: usize, device_id: Option<usize>) -> crate::search::ImpressionSource {
+        crate::search::ImpressionSource { user_id, device_id }
+    }
+
+    #[test]
+    fn impressions_count_once_per_user_device_item_and_day() {
+        use crate::search::HashedItemType::{Album, Artist};
+        let (store, _temp_dir) = create_tmp_store();
+        let day = 20251201;
+        assert!(store
+            .record_impression("artist1", Artist, impression(1, Some(10)), day)
+            .unwrap());
+        assert!(!store
+            .record_impression("artist1", Artist, impression(1, Some(10)), day)
+            .unwrap());
+        assert!(store
+            .record_impression("artist1", Artist, impression(1, Some(11)), day)
+            .unwrap());
+        assert!(store
+            .record_impression("artist1", Artist, impression(1, Some(10)), day + 1)
+            .unwrap());
+        assert!(store
+            .record_impression("album1", Album, impression(1, None), day)
+            .unwrap());
+
+        let totals = store.impression_totals(day).unwrap();
+        assert_eq!(totals.get(&("artist1".into(), Artist)), Some(&3));
+        assert_eq!(totals.get(&("album1".into(), Album)), Some(&1));
+        let later = store.impression_totals(day + 1).unwrap();
+        assert_eq!(later.get(&("artist1".into(), Artist)), Some(&1));
+        assert_eq!(later.get(&("album1".into(), Album)), None);
+    }
+
+    #[test]
+    fn impressions_stop_counting_past_daily_budgets() {
+        use crate::search::HashedItemType::Track;
+        let (store, _temp_dir) = create_tmp_store();
+        let day = 20251201;
+        for index in 0..IMPRESSION_DEVICE_DAILY_BUDGET {
+            assert!(store
+                .record_impression(&format!("device-{index}"), Track, impression(1, Some(10)), day)
+                .unwrap());
+        }
+        assert!(!store
+            .record_impression("over-device", Track, impression(1, Some(10)), day)
+            .unwrap());
+        for index in 0..IMPRESSION_USER_DAILY_BUDGET {
+            let device = 20 + (index / IMPRESSION_DEVICE_DAILY_BUDGET) as usize;
+            assert!(store
+                .record_impression(&format!("user-{index}"), Track, impression(2, Some(device)), day)
+                .unwrap());
+        }
+        assert!(!store
+            .record_impression("over-user", Track, impression(2, Some(99)), day)
+            .unwrap());
+        let totals = store.impression_totals(day).unwrap();
+        assert!(!totals.contains_key(&("over-device".into(), Track)));
+        assert!(!totals.contains_key(&("over-user".into(), Track)));
+    }
+
+    #[test]
+    fn old_impressions_are_pruned() {
+        use crate::search::HashedItemType::Artist;
+        let (store, _temp_dir) = create_tmp_store();
+        store
+            .record_impression("old", Artist, impression(1, None), 20240101)
+            .unwrap();
+        store
+            .record_impression("new", Artist, impression(1, None), 20250101)
+            .unwrap();
+        assert_eq!(store.prune_impressions(20250101).unwrap(), 1);
+        let totals = store.impression_totals(0).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert!(totals.contains_key(&("new".into(), Artist)));
+        // Their budget rows went too: the old day can count again.
+        assert!(store
+            .record_impression("old", Artist, impression(1, None), 20240101)
+            .unwrap());
+    }
+
+    #[test]
+    fn imported_impressions_are_kept_once_however_often_imported() {
+        use crate::search::{
+            HashedItemType::Artist, LegacyDailyImpressions, LegacyImpressionEvent,
+            LegacyImpressions,
+        };
+        let (store, _temp_dir) = create_tmp_store();
+        let legacy = LegacyImpressions {
+            daily: vec![LegacyDailyImpressions {
+                item_id: "a1".into(),
+                item_type: "artist".into(),
+                date: 20251201,
+                count: 7,
+            }],
+            events: vec![LegacyImpressionEvent {
+                user_id: 1,
+                device_id: -1,
+                item_id: "a1".into(),
+                item_type: "artist".into(),
+                date: 20251201,
+            }],
+        };
+        store.import_impressions(&legacy).unwrap();
+        store.import_impressions(&legacy).unwrap();
+        assert_eq!(
+            store.impression_totals(0).unwrap().get(&("a1".into(), Artist)),
+            Some(&7)
+        );
+        // The imported event still blocks a repeat on that day.
+        assert!(!store
+            .record_impression("a1", Artist, impression(1, None), 20251201)
+            .unwrap());
+    }
+
     #[test]
     fn test_create_user() {
         let (store, _temp_dir) = create_tmp_store();

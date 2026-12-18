@@ -344,6 +344,11 @@ mod tests {
         fn list_active_job_ids(&self) -> anyhow::Result<Vec<String>> {
             Ok(self.active_ids.clone())
         }
+        fn download_requests_awaiting_review(
+            &self,
+        ) -> anyhow::Result<std::collections::HashSet<String>> {
+            unimplemented!()
+        }
         fn create_file(&self, _file: &crate::ingestion::IngestionFile) -> anyhow::Result<()> {
             unimplemented!()
         }

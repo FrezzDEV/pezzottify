@@ -14,6 +14,7 @@ use super::schema::INGESTION_SCHEMA_SQL;
 use crate::agent::reasoning::ReasoningStep;
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -70,6 +71,9 @@ pub trait IngestionStore: Send + Sync {
     /// Returns IDs of jobs with status NOT IN ('COMPLETED', 'FAILED').
     /// Used by cleanup jobs to identify orphaned temp directories.
     fn list_active_job_ids(&self) -> Result<Vec<String>>;
+
+    /// Download request IDs whose downloaded files are waiting for human review.
+    fn download_requests_awaiting_review(&self) -> Result<HashSet<String>>;
 
     // ==================== File Operations ====================
 
@@ -441,6 +445,24 @@ impl IngestionStore for SqliteIngestionStore {
         let ids = stmt
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(ids)
+    }
+
+    fn download_requests_awaiting_review(&self) -> Result<HashSet<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT context_id FROM ingestion_jobs
+             WHERE status = ?1 AND context_type = ?2 AND context_id IS NOT NULL",
+        )?;
+        let ids = stmt
+            .query_map(
+                params![
+                    IngestionJobStatus::AwaitingReview.as_str(),
+                    IngestionContextType::DownloadRequest.as_str()
+                ],
+                |row| row.get(0),
+            )?
+            .collect::<rusqlite::Result<HashSet<String>>>()?;
         Ok(ids)
     }
 

@@ -30,7 +30,7 @@ struct MetadataTrack {
     disc_number: i32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Track {
     id: String,
     name: String,
@@ -49,11 +49,20 @@ struct Active {
     retry: u32,
     retry_at: i64,
 }
+impl Active {
+    fn needs_audio(&self) -> bool {
+        self.tracks.as_ref().is_none_or(|t| self.next < t.len())
+    }
+}
 #[derive(Serialize, Deserialize, Default)]
 struct WakeIntent {
     revision: i64,
     run_at: Option<String>,
 }
+
+/// Spotify refuses audio keys requested too quickly: at about 5 s apart 72 of 172
+/// were refused, at 20 to 30 s apart 1 of 40. Playback does not go through here.
+const AUDIO_SPACING_SECS: i64 = 25;
 
 pub(crate) struct Worker {
     manager: Arc<DownloadManager>,
@@ -64,6 +73,8 @@ pub(crate) struct Worker {
     active: Option<Active>,
     circuit_until: i64,
     consecutive_failures: u32,
+    /// Earliest start of the next audio request, across albums.
+    next_audio_at: i64,
 }
 
 fn content_error(error: &str) -> bool {
@@ -107,6 +118,7 @@ impl Worker {
             active,
             circuit_until,
             consecutive_failures: 0,
+            next_audio_at: 0,
         })
     }
 
@@ -273,7 +285,16 @@ impl Worker {
             .collect())
     }
 
-    async fn download(&self, track: &Track, dir: &std::path::Path) -> Result<()> {
+    /// When the active album may take its next step.
+    fn due(&self, active: &Active) -> i64 {
+        if active.needs_audio() {
+            active.retry_at.max(self.next_audio_at)
+        } else {
+            active.retry_at
+        }
+    }
+
+    async fn download(&mut self, track: &Track, dir: &std::path::Path) -> Result<()> {
         // Stable names allow a restart to reuse only atomically published files.
         for extension in ["mp3", "ogg", "flac", "m4a", "wav", "aac", "opus", "wma"] {
             let path = dir.join(format!("{}.{}", track.id, extension));
@@ -281,6 +302,7 @@ impl Worker {
                 return Ok(());
             }
         }
+        self.next_audio_at = Utc::now().timestamp() + AUDIO_SPACING_SECS;
         tokio::time::timeout(Duration::from_secs(180), async {
             let mut audio = self
                 .downloader
@@ -327,8 +349,8 @@ impl Worker {
         let dir = self.ingestion.worker_directory(&active.job).await?;
         let tracks = active.tracks.as_ref().unwrap();
         if active.next < tracks.len() {
-            let track = &tracks[active.next];
-            match self.download(track, &dir).await {
+            let track = tracks[active.next].clone();
+            match self.download(&track, &dir).await {
                 Ok(()) => {}
                 Err(error) if content_error(&format!("{error:#}")) => {
                     tracing::warn!(track=%track.id,%error,"Unavailable album track left for ingestion review");
@@ -416,7 +438,7 @@ impl Worker {
             self.save_active()?;
             return self.publish(Some(now + 1)).await;
         }
-        let due = self.active.as_ref().unwrap().retry_at;
+        let due = self.due(self.active.as_ref().unwrap());
         if due > now {
             return self.publish(Some(due)).await;
         }
@@ -457,7 +479,7 @@ impl Worker {
             }
         }
         let deadline = if let Some(active) = &self.active {
-            Some(active.retry_at.max(Utc::now().timestamp() + 1))
+            Some(self.due(active).max(Utc::now().timestamp() + 1))
         } else {
             let (ready, future) = self.candidates(Utc::now().timestamp())?;
             if ready.is_empty() {
@@ -590,6 +612,30 @@ mod tests {
         worker.step().await.unwrap();
         assert!(worker.active.is_none());
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn audio_requests_are_spaced_but_ingestion_does_not_wait() {
+        let root = tempfile::TempDir::new().unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let downloader = downloader(false, count.clone()).await;
+        let mut worker = fixture(root.path(), downloader.base_url().unwrap());
+        let start = Utc::now().timestamp();
+        worker.step().await.unwrap();
+        assert!(worker.next_audio_at >= start + AUDIO_SPACING_SECS);
+        assert_eq!(
+            worker.due(worker.active.as_ref().unwrap()),
+            worker.next_audio_at
+        );
+
+        worker.step().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        worker.next_audio_at = 0;
+        worker.step().await.unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // Every track is here, so the album may be ingested at once.
+        assert_eq!(worker.due(worker.active.as_ref().unwrap()), 0);
     }
 
     #[tokio::test]

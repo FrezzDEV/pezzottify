@@ -155,6 +155,9 @@ impl Worker {
     fn candidates(&self, now: i64) -> Result<(Vec<QueueItem>, Option<i64>)> {
         let attempts = self.history.attempts()?;
         let blocked = album_worker_history::blacklisted(&attempts);
+        // The request stays in progress until a reviewer answers. Downloading it
+        // again would only add another copy and another identical review.
+        let in_review = self.ingestion.download_requests_awaiting_review()?;
         let quota_micros = album_worker_history::quota_ready_at(&attempts, now * 1_000_000)?;
         let quota =
             quota_micros.div_euclid(1_000_000) + i64::from(quota_micros.rem_euclid(1_000_000) != 0);
@@ -177,6 +180,7 @@ impl Worker {
                             | QueueStatus::RetryWaiting
                     )
                     || blocked.contains(&item.content_id)
+                    || in_review.contains(&item.id)
                 {
                     continue;
                 }
@@ -503,7 +507,10 @@ mod tests {
         download_manager::{
             DownloadQueueStore, QueuePriority, RequestSource, SqliteDownloadQueueStore,
         },
-        ingestion::{IngestionManagerConfig, SqliteIngestionStore},
+        ingestion::{
+            IngestionContextType, IngestionJob, IngestionJobStatus, IngestionManagerConfig,
+            IngestionStore, SqliteIngestionStore,
+        },
         search::Fts5LevenshteinSearchVault,
     };
     use simple_server::{
@@ -583,6 +590,34 @@ mod tests {
         worker.step().await.unwrap();
         assert!(worker.active.is_none());
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn request_is_not_downloaded_again_while_its_files_await_review() {
+        let root = tempfile::TempDir::new().unwrap();
+        let worker = fixture(root.path(), "http://127.0.0.1:1".into());
+        let store =
+            SqliteIngestionStore::open(&root.path().join("ingestion.db"), &DbRegistry::new())
+                .unwrap();
+        let now = Utc::now().timestamp();
+        let ready = |at| worker.candidates(at).unwrap().0.len();
+        assert_eq!(ready(now), 1);
+
+        let mut job = IngestionJob::new("job", "1", "album", 1, 1).with_context(
+            IngestionContextType::DownloadRequest,
+            Some("request".into()),
+        );
+        job.status = IngestionJobStatus::AwaitingReview;
+        store.create_job(&job).unwrap();
+        // Well past the one-day pause after a finished download.
+        let later = now + 30 * 86_400;
+        assert_eq!(ready(later), 0);
+        assert_eq!(worker.candidates(later).unwrap().1, None);
+
+        // A rejected download may be fetched again.
+        job.status = IngestionJobStatus::Failed;
+        store.update_job(&job).unwrap();
+        assert_eq!(ready(later), 1);
     }
 
     #[tokio::test]

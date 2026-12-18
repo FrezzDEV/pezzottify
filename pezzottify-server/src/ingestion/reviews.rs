@@ -125,6 +125,13 @@ impl IngestionManager {
         Ok(self.store.get_pending_reviews_by_user(user_id, limit)?)
     }
 
+    /// Download request IDs whose files already wait for a reviewer.
+    pub(crate) fn download_requests_awaiting_review(
+        &self,
+    ) -> Result<std::collections::HashSet<String>, IngestionError> {
+        Ok(self.store.download_requests_awaiting_review()?)
+    }
+
     /// Delete a job and its associated files.
     pub async fn delete_job(&self, job_id: &str) -> Result<(), IngestionError> {
         // Clean up temp files

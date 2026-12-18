@@ -37,4 +37,8 @@
     <string name="notification_channel_bug_reports_description">Nuove segnalazioni di bug e feedback degli utenti (solo amministratori)</string>
     <string name="notification_channel_sync_name">Sincronizzazione</string>
     <string name="notification_sync_title">Sincronizzazione in corso</string>
+    <string name="local_network_denied_title">Impossibile raggiungere il server di casa</string>
+    <string name="local_network_denied_text">Il server è su questa rete e Android impedisce a Pezzottify di raggiungerlo finché non consenti \"Dispositivi nelle vicinanze\" nelle autorizzazioni dell\'app.</string>
+    <string name="local_network_open_settings">Apri impostazioni</string>
+    <string name="local_network_not_now">Non ora</string>
 </resources>

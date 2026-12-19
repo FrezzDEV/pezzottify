@@ -141,6 +141,9 @@ jobs:
               }
               resolutionStrategy {
                   eachPlugin {
+                      if (requested.id.id == "com.google.devtools.ksp") {
+                          useModule("com.google.devtools.ksp:symbol-processing-gradle-plugin:${requested.version}")
+                      }
                       val modules = mapOf(
                           "com.lelloman.paravoid" to "paravoid-gradle-plugin",
                           "com.lelloman.paravoid.module" to "paravoid-gradle-plugin",

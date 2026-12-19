@@ -1,0 +1,138 @@
+name: Android APK
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "android/**"
+      - ".github/workflows/android-apk.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  standalone-player:
+    name: Build standalone player APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      # The standalone player does not depend on the private Paravoid/Fucina
+      # artifacts. Use a temporary, reduced Gradle project so Gradle does not
+      # resolve the unrelated main-app plugin while configuring this build.
+      - name: Configure isolated standalone-player build
+        working-directory: android
+        shell: bash
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url = uri("https://jitpack.io") }
+              }
+          }
+          rootProject.name = "PezzottifyStandalonePlayer"
+          include(":player-app")
+          include(":theme")
+          include(":equalizer")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              alias(libs.plugins.android.application) apply false
+              alias(libs.plugins.kotlin.android) apply false
+              alias(libs.plugins.kotlin.compose) apply false
+              alias(libs.plugins.kotlin.serialization) apply false
+              alias(libs.plugins.android.library) apply false
+              alias(libs.plugins.hilt) apply false
+              alias(libs.plugins.kapt) apply false
+          }
+          EOF
+
+      - name: Build standalone player debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon --no-parallel --max-workers=2 :player-app:assembleDebug
+
+      - name: Upload standalone player APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pezzottify-standalone-player-debug
+          path: android/player-app/build/outputs/apk/debug/player-app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  main-app:
+    name: Build main Pezzottify APK (Fucina network required)
+    if: ${{ vars.FUCINA_RUNNER_LABEL != '' }}
+    runs-on: ${{ vars.FUCINA_RUNNER_LABEL }}
+    timeout-minutes: 75
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+
+      - name: Trust Fucina certificate (when configured)
+        env:
+          FUCINA_CA_CERT: ${{ secrets.FUCINA_CA_CERT }}
+        run: |
+          set -eu
+          if [ -n "$FUCINA_CA_CERT" ]; then
+            printf '%s\n' "$FUCINA_CA_CERT" > "$RUNNER_TEMP/fucina-root.crt"
+            keytool -importcert -noprompt -trustcacerts -alias fucina-root \\
+              -file "$RUNNER_TEMP/fucina-root.crt" -cacerts -storepass changeit
+          fi
+
+      - name: Build main Pezzottify phone APK
+        working-directory: android
+        env:
+          FUCINA_MAVEN_TOKEN: ${{ secrets.FUCINA_MAVEN_TOKEN }}
+        run: |
+          set -eu
+          test -n "$FUCINA_MAVEN_TOKEN" || {
+            echo "::error::Add the FUCINA_MAVEN_TOKEN Actions secret."
+            exit 1
+          }
+          ./gradlew --no-daemon --no-parallel --max-workers=2 :app:assembleNormalPhoneDebug
+
+      - name: Upload main Pezzottify APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: pezzottify-main-phone-debug
+          path: android/app/build/outputs/apk/normalPhone/debug/app-normal-phone-debug.apk
+          if-no-files-found: error
+          retention-days: 14

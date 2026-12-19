@@ -89,19 +89,18 @@ jobs:
           retention-days: 14
 
   main-app:
-    name: Build main Pezzottify APK (Fucina network required)
-    if: ${{ vars.FUCINA_RUNNER_LABEL != '' }}
-    runs-on: ${{ vars.FUCINA_RUNNER_LABEL }}
-    timeout-minutes: 75
+    name: Build main Pezzottify phone APK (public JitPack dependencies)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
-      - name: Checkout
+      - name: Checkout Pezzottify
         uses: actions/checkout@v4
 
-      - name: Set up JDK 21
+      - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "17"
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -109,30 +108,78 @@ jobs:
           packages: platform-tools
 
       - name: Install Android SDK packages
-        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;36.0.0"
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "build-tools;36.0.0"
 
-      - name: Trust Fucina certificate (when configured)
-        env:
-          FUCINA_CA_CERT: ${{ secrets.FUCINA_CA_CERT }}
-        run: |
-          set -eu
-          if [ -n "$FUCINA_CA_CERT" ]; then
-            printf '%s\n' "$FUCINA_CA_CERT" > "$RUNNER_TEMP/fucina-root.crt"
-            keytool -importcert -noprompt -trustcacerts -alias fucina-root \\
-              -file "$RUNNER_TEMP/fucina-root.crt" -cacerts -storepass changeit
-          fi
-
-      - name: Build main Pezzottify phone APK
+      - name: Use public Paravoid JitPack coordinates and Gradle 8.13 toolchain
         working-directory: android
-        env:
-          FUCINA_MAVEN_TOKEN: ${{ secrets.FUCINA_MAVEN_TOKEN }}
+        shell: bash
         run: |
           set -eu
-          test -n "$FUCINA_MAVEN_TOKEN" || {
-            echo "::error::Add the FUCINA_MAVEN_TOKEN Actions secret."
-            exit 1
+          # Paravoid's documented public JitPack path uses its Gradle 8.13/JDK 17
+          # build. Keep all edits local to this runner; no application source changes.
+          sed -i 's#gradle-9.1.0-bin.zip#gradle-8.13-bin.zip#' gradle/wrapper/gradle-wrapper.properties
+          python3 - <<'PY'
+          from pathlib import Path
+          catalog = Path("gradle/libs.versions.toml")
+          value = catalog.read_text()
+          value = value.replace('agp = "9.0.0"', 'agp = "8.13.2"')
+          value = value.replace('paravoid = "8e29d356e02b-gradle9-bt36"', 'paravoid = "8e29d356e02b"')
+          value = value.replace('group = "com.lelloman.paravoid"', 'group = "com.github.lelloman.paravoid-android"')
+          catalog.write_text(value)
+          PY
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven {
+                      url = uri("https://jitpack.io")
+                      content { includeGroup("com.github.lelloman.paravoid-android") }
+                  }
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+              resolutionStrategy {
+                  eachPlugin {
+                      val modules = mapOf(
+                          "com.lelloman.paravoid" to "paravoid-gradle-plugin",
+                          "com.lelloman.paravoid.module" to "paravoid-gradle-plugin",
+                          "com.lelloman.paravoid.shell" to "paravoid-gradle-plugin",
+                          "com.lelloman.paravoid.hilt" to "paravoid-hilt",
+                          "com.lelloman.paravoid.work" to "paravoid-work"
+                      )
+                      modules[requested.id.id]?.let { module ->
+                          useModule("com.github.lelloman.paravoid-android:$module:${requested.version}")
+                      }
+                  }
+              }
           }
-          ./gradlew --no-daemon --no-parallel --max-workers=2 :app:assembleNormalPhoneDebug
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url = uri("https://jitpack.io") }
+                  mavenLocal()
+              }
+          }
+          rootProject.name = "Pezzottify"
+          include(":app")
+          include(":ui")
+          include(":remoteapi")
+          include(":localdata")
+          include(":debuginterface")
+          include(":player")
+          include(":logger")
+          include(":domain")
+          include(":player-app")
+          include(":theme")
+          include(":equalizer")
+          EOF
+
+      - name: Build main Pezzottify phone debug APK
+        working-directory: android
+        run: ./gradlew --no-daemon --no-parallel --max-workers=2 :app:assembleNormalPhoneDebug
 
       - name: Upload main Pezzottify APK
         uses: actions/upload-artifact@v4
